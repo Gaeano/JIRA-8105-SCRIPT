@@ -83,7 +83,7 @@ function doPost(e) {
 const ISSUE_TYPE_TO_SHEET = {
   "invoice":     SHEETS.PARENT,
   "peza permit": SHEETS.PARENT,
-  "laptop":      SHEETS.LAPTOP,
+  "machine details":      SHEETS.LAPTOP,
   "add-on":      SHEETS.ADDONS,
   "add-ons":     SHEETS.ADDONS
 };
@@ -217,7 +217,7 @@ function generatePermitFromTemplate(parentIssueKey){
   const templateFile = DriveApp.getFileById(templateID);
   const outputFolder = DriveApp.getFolderById(outputFolderId);
 
-  return templateFile.makeCopy(`Peza Permit - ${parentIssueKey}`, outputFolder);
+  return templateFile.makeCopy(`${parentIssueKey}`, outputFolder);
 
 }
 
