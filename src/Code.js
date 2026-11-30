@@ -32,6 +32,7 @@ function doPost(e) {
     const issue = fetchJiraIssue(issueKey);
     const sheetName = sheetNameForIssue(issue);
     populateSheetWithIssueData(issue, sheetName);
+    generatePermitFromTemplate(issueKey);
 
     return jsonResponse({ status: 'success', issueKey, sheet: sheetName});
 
@@ -174,7 +175,7 @@ function populateSheetWithIssueData(issueData, sheetName) {
 }
 
 
-function generatedPermitFromTemplate(parentIssueKey){
+function generatePermitFromTemplate(parentIssueKey){
   const templateID = PROPS.TEMPLATE_DOC_ID;
   const outputFolderId = PROPS.OUTPUT_FOLDER_ID;
 
@@ -187,6 +188,7 @@ function generatedPermitFromTemplate(parentIssueKey){
 
   body.replaceText("{{item_name}}", "jules gay");
 
+  doc.saveAndClose();
 
 }
 
