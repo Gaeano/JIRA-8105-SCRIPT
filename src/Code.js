@@ -173,6 +173,23 @@ function populateSheetWithIssueData(issueData, sheetName) {
   console.log(`[${sheetName}] Updated row for ${issueData.key} (new hash: ${newHash})`);
 }
 
+
+function generatedPermitFromTemplate(parentIssueKey){
+  const templateID = PROPS.TEMPLATE_DOC_ID;
+  const outputFolderId = PROPS.OUTPUT_FOLDER_ID;
+
+  const templateFile = DriveApp.getFileById(templateID);
+  const outputFolder = DriveApp.getFolderById(outputFolderId);
+  const newFile = templateFile.makeCopy(`Peza Permit - ${parentIssueKey}`, outputFolder);
+
+  const doc = DocumentApp.openById(newFile.getId());
+  const body = doc.getBody(); 
+
+  body.replaceText("{{item_name}}", "jules gay");
+
+
+}
+
 /** HELPERS */
 function jsonResponse(obj){ return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
 
