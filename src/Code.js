@@ -32,13 +32,48 @@ function doPost(e) {
     const issue = fetchJiraIssue(issueKey);
     const sheetName = sheetNameForIssue(issue);
     populateSheetWithIssueData(issue, sheetName);
-    generatePermitFromTemplate(issueKey);
 
-    return jsonResponse({ status: 'success', issueKey, sheet: sheetName});
+    let docUrl = "";
 
-  } catch(err) {
+   if (sheetName === SHEETS.PARENT) {
+      const subtasks = issue.fields?.subtasks || [];
+      const laptopIssues = [];
+      const addonIssues = [];
+
+      subtasks.forEach(sub => {
+        const fullSub = fetchJiraIssue(sub.key);
+        const subSheet = sheetNameForIssue(fullSub);
+        populateSheetWithIssueData(fullSub, subSheet);
+
+        if (subSheet === SHEETS.LAPTOP) laptopIssues.push(fullSub);
+        if (subSheet === SHEETS.ADDONS) addonIssues.push(fullSub);
+      });
+
+      // 3. Check if a permit Doc was already generated for this parent to prevent duplicates
+      const parentRowIndex = findRowByIssueKey(SHEETS.PARENT, issue.key);
+      const parentRow = getSheetData(SHEETS.PARENT)[parentRowIndex];
+      const alreadyGenerated = parentRow[8] === true || parentRow[8] === "TRUE";
+
+      if (!alreadyGenerated) {
+        const newDocFile = generatePermitFromTemplate(issue.key);
+        populatePermitDoc(newDocFile.getId(), issue, laptopIssues, addonIssues);
+
+        docUrl = newDocFile.getUrl();
+        writeToCell(SHEETS.PARENT, parentRowIndex, 8, true);       // doc_generated
+        writeToCell(SHEETS.PARENT, parentRowIndex, 9, new Date()); // doc_generated_at
+        writeToCell(SHEETS.PARENT, parentRowIndex, 10, docUrl);    // generated_doc_url
+        console.log(`[${SHEETS.PARENT}] Generated and populated PEZA Permit for ${issue.key}: ${docUrl}`);
+      } else {
+        docUrl = parentRow[10] || null;
+        console.log(`[${SHEETS.PARENT}] Doc already generated for ${issue.key}. Skipping doc creation.`);
+      }
+    }
+
+    return jsonResponse({ status: 'success', issueKey, sheet: sheetName, docUrl });
+
+  } catch (err) {
     console.error('doPost error:', err);
-    return jsonResponse({ status: 'error', message: err instanceof Error ? err.message : String(err)});
+    return jsonResponse({ status: 'error', message: err instanceof Error ? err.message : String(err) });
   }
 }
 
@@ -181,15 +216,85 @@ function generatePermitFromTemplate(parentIssueKey){
 
   const templateFile = DriveApp.getFileById(templateID);
   const outputFolder = DriveApp.getFolderById(outputFolderId);
-  const newFile = templateFile.makeCopy(`Peza Permit - ${parentIssueKey}`, outputFolder);
 
-  const doc = DocumentApp.openById(newFile.getId());
-  const body = doc.getBody(); 
+  return templateFile.makeCopy(`Peza Permit - ${parentIssueKey}`, outputFolder);
 
-  body.replaceText("{{item_name}}", "jules gay");
+}
+
+function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = []) {
+  const doc = DocumentApp.openById(docId);
+  const body = doc.getBody();
+
+  // Helper to unwrap Jira dropdowns, arrays, and rich-text (ADF) objects
+  const formatField = (val) => {
+    if (val === null || val === undefined) return "";
+    if (Array.isArray(val)) {
+      return val
+        .map(item => (item && typeof item === 'object' ? (item.value ?? item.name ?? toPlainText(item)) : item))
+        .filter(Boolean)
+        .join(', ');
+    }
+    if (typeof val === 'object') {
+      return val.value ?? val.name ?? toPlainText(val).trim();
+    }
+    return String(val).trim();
+  };
+
+  // Helper to format currency numbers passed directly from Jira
+  const formatCurrency = (val) => {
+    if (val === null || val === undefined || val === "") return "";
+    return Number(val).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  };
+
+  // Parent fields
+  const pf = parentIssue.fields;
+  const lateFilingText = isLateFiling(pf.customfield_11592) ? "LATE FILING" : "";
+  const totalAmount = formatCurrency(pf.customfield_11593);
+
+  // Primary Laptop details
+  const primaryLaptop = laptopIssues[0]?.fields || {};
+  const itemName = primaryLaptop.summary || "";
+
+  const specsList = [
+    formatField(primaryLaptop.customfield_10255), // Processor
+    formatField(primaryLaptop.customfield_10252), // RAM
+    formatField(primaryLaptop.customfield_10253), // Storage
+    formatField(primaryLaptop.customfield_10256), // Graphics
+    formatField(primaryLaptop.customfield_11597), // Display
+    formatField(primaryLaptop.customfield_10257)  // OS
+  ].filter(Boolean);
+  const itemDesc = specsList.join(" / ");
+
+  const qty = formatField(primaryLaptop.customfield_11595);
+  const unitPrice = formatCurrency(primaryLaptop.customfield_11596);
+  // Swap customfield_11593 below if your laptop subtask has its own dedicated item amount field ID
+  const itemAmount = formatCurrency(primaryLaptop.customfield_11593 ?? pf.customfield_11593);
+  const serialNumbers = formatField(primaryLaptop.customfield_10250);
+
+  // Add-ons list
+  const addonsText = addonIssues
+    .map(addon => {
+      const af = addon.fields;
+      const aQty = af.customfield_11595 ? `${af.customfield_11595}x ` : "";
+      return `${aQty}${af.summary || ""}`.trim();
+    })
+    .filter(Boolean)
+    .join("\n");
+
+  // Replace template placeholders
+  body.replaceText("\\{\\{item_name\\}\\}", itemName);
+  body.replaceText("\\{\\{ITEM_DESC\\}\\}", itemDesc);
+  body.replaceText("\\{\\{ADD-ONS\\}\\}", addonsText);
+  body.replaceText("\\{\\{ITEM_QTY\\}\\}", qty);
+  body.replaceText("\\{\\{ITEM_UNIT\\}\\}", "UNIT");
+  body.replaceText("\\{\\{ITEM_PRICE\\}\\}", unitPrice);
+  body.replaceText("\\{\\{ITEM_AMOUNT\\}\\}", itemAmount);
+  body.replaceText("\\{\\{TOTAL\\}\\}", totalAmount);
+  body.replaceText("\\{\\{S/N\\}\\}", serialNumbers);
+  body.replaceText("\\{\\{SI_NO\\}\\}", parentIssue.key);
+  body.replaceText("\\{\\{LATE_FILING\\}\\}", lateFilingText);
 
   doc.saveAndClose();
-
 }
 
 /** HELPERS */
