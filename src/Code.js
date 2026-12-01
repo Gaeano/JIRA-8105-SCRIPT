@@ -18,6 +18,16 @@ const METADATA_KEYS = new Set([
   "row_hash"
 ])
 
+const DOC_CONFIG = {
+  FONT: 'Times New Roman',
+  DESC_SIZE: 6.5,
+  BATCH_GAP_PT: 6,
+  MAX_ITEMS_PT: 160,    
+  SN_LABEL: 'S/N:',
+  KEEP_CENTAVOS_WHEN_ZERO: false,
+  TIMEZONE: 'Asia/Manila'
+};
+
 function doPost(e) {
   try {
     const payload = JSON.parse(e.postData.contents);
@@ -240,59 +250,107 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     return String(val).trim();
   };
 
-  // Helper to format currency numbers passed directly from Jira
-  const formatCurrency = (val) => {
-    if (val === null || val === undefined || val === "") return "";
-    return Number(val).toLocaleString('en-PH', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const toNum = (val, fallback = 0) => {
+    const n = parseFloat(String(val ?? '').replace(/,/g, ''));
+    return isNaN(n) ? fallback : n;
   };
 
+  const items = [];
+  let computedTotal = 0;
+
+  laptopIssues.forEach(laptop => {
+    const l = extractByFieldMap_(laptop, 'LAPTOP');
+    const qty = toNum(l.quantity, 1);
+    const unitPrice = toNum(l.unit_price, 0);
+    const amount = Math.round ((qty * unitPrice + Number.EPSILON) * 100) / 100;
+    computedTotal += amount;
+
+    const lines = [formatField(l.summary).toUpperCase()].filter(Boolean);
+    const specs = [
+      formatField(l.processor),
+      formatField(l.ram),
+      formatField(l.storage),
+      formatField(l.graphics),
+      formatField(l.display),
+      formatField(l.os),
+      formatField(l["Computer Peripherals"]),
+    ].filter(Boolean);
+
+    specs.forEach(s => lines.push(s.toUpperCase()));
+
+    const serials = formatField(l.serial_numbers);
+
+    items.push({
+      lines,
+      qty: String(qty),
+      unit: formatField(l.item_type).toUpperCase(),
+      price: formatPeso_(unitPrice),
+      amt: formatPeso_(amount),
+    });
+  });
+
+  addonIssues.forEach(addon => {
+    const a = extractByFieldMap_(addon, 'ADDONS');
+    const qty = toNum(a.quantity, 1);
+    const unitPrice = toNum(a.unit_price, 0);
+    const amount = Math.round((qty * unitPrice + Number.EPSILON) * 100) / 100;
+    computedTotal += amount;
+
+    items.push({
+      lines: [formatField(a.summary).toUpperCase()],
+      qty: String(qty),
+      unit: formatField(a.item_type).toUpperCase(),
+      price: formatPeso_(unitPrice),
+      amt: formatPeso_(amount)
+    });
+  });
+
+  const table = findTableWith_(body, '{{ITEM_DESC}}');
+  const tIdx = findRowIndex_(table, '{{ITEM_DESC}}');
+  const tmplRow = table.getRow(tIdx).copy();
+
+  items.forEach((_, i) => table.insertTableRow(tIdx + i, tmplRow.copy()));
+  table.removeRow(tIdx + items.length);
+
+  items.forEach((it, i) => {
+    const row = table.getRow(tIdx + i);
+    writeCell_(row.getCell(1), it.lines, DOC_CONFIG.DESC_SIZE, DOC_CONFIG.BATCH_GAP_PT);
+    writeCell_(row.getCell(2), [it.qty], 10, 0);
+    writeCell_(row.getCell(3), [it.unit], 8, 0);
+    writeCell_(row.getCell(4), [it.price], 8, 0);
+    writeCell_(row.getCell(5), [it.amt], 7.5, 0);
+  });
+
+  let usedPt = 0;
+  items.forEach(it => {
+    const wrappedLines = it.lines.reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 45)), 0);
+    usedPt += (wrappedLines * DOC_CONFIG.DESC_SIZE * 1.2) + DOC_CONFIG.BATCH_GAP_PT;
+  });
+
+  const spacerIdx = findRowIndex_(table, '{{SPACER}}');
+  const spacerRow = table.getRow(spacerIdx);
+  spacerRow.replaceText('\\{\\{SPACER\\}\\}', '');
+  spacerRow.setMinimumHeight(Math.max(0, Math.round(DOC_CONFIG.MAX_ITEMS_PT - usedPt)));
+
   // Parent fields
-  const pf = parentIssue.fields;
-  const lateFilingText = isLateFiling(pf.customfield_11592) ? "LATE FILING" : "";
-  const totalAmount = formatCurrency(pf.customfield_11593);
+  const p = extractByFieldMap_(parentIssue, 'PARENT');
+  const totalVal = (p.total_price !== null && p.total_price !== undefined && p.total_price !== "")
+    ? toNum(p.total_price, computedTotal)
+    : computedTotal;
 
-  // Primary Laptop details
-  const primaryLaptop = laptopIssues[0]?.fields || {};
-  const itemName = primaryLaptop.summary || "";
+  const supplierText = [
+    formatField(p.supplier_name),
+    formatField(p.supplier_address)
+  ].filter(Boolean).join(', ').toUpperCase();
 
-  const specsList = [
-    formatField(primaryLaptop.customfield_10255), // Processor
-    formatField(primaryLaptop.customfield_10252), // RAM
-    formatField(primaryLaptop.customfield_10253), // Storage
-    formatField(primaryLaptop.customfield_10256), // Graphics
-    formatField(primaryLaptop.customfield_11597), // Display
-    formatField(primaryLaptop.customfield_10257)  // OS
-  ].filter(Boolean);
-  const itemDesc = specsList.join(" / ");
+  const receivedIso = p.date_received ? String(p.date_received).slice(0, 10) : '';
+  const dateText = /^\d{4}-\d{2}-\d{2}$/.test(receivedIso) ? formatLongDate_(receivedIso) : '';
 
-  const qty = formatField(primaryLaptop.customfield_11595);
-  const unitPrice = formatCurrency(primaryLaptop.customfield_11596);
-  // Swap customfield_11593 below if your laptop subtask has its own dedicated item amount field ID
-  const itemAmount = formatCurrency(primaryLaptop.customfield_11593 ?? pf.customfield_11593);
-  const serialNumbers = formatField(primaryLaptop.customfield_10250);
-
-  // Add-ons list
-  const addonsText = addonIssues
-    .map(addon => {
-      const af = addon.fields;
-      const aQty = af.customfield_11595 ? `${af.customfield_11595}x ` : "";
-      return `${aQty}${af.summary || ""}`.trim();
-    })
-    .filter(Boolean)
-    .join("\n");
-
-  // Replace template placeholders
-  body.replaceText("\\{\\{item_name\\}\\}", itemName);
-  body.replaceText("\\{\\{ITEM_DESC\\}\\}", itemDesc);
-  body.replaceText("\\{\\{ADD-ONS\\}\\}", addonsText);
-  body.replaceText("\\{\\{ITEM_QTY\\}\\}", qty);
-  body.replaceText("\\{\\{ITEM_UNIT\\}\\}", "UNIT");
-  body.replaceText("\\{\\{ITEM_PRICE\\}\\}", unitPrice);
-  body.replaceText("\\{\\{ITEM_AMOUNT\\}\\}", itemAmount);
-  body.replaceText("\\{\\{TOTAL\\}\\}", totalAmount);
-  body.replaceText("\\{\\{S/N\\}\\}", serialNumbers);
-  body.replaceText("\\{\\{SI_NO\\}\\}", parentIssue.key);
-  body.replaceText("\\{\\{LATE_FILING\\}\\}", lateFilingText);
+  replacePlaceholder_(body, 'TOTAL', formatPeso_(totalVal));
+  replacePlaceholder_(body, 'SI_NO', p.jira_issue_key); // or formatField(p.summary)
+  replacePlaceholder_(body, 'LATE_FILING', p.is_late_filing ? 'LATE FILING' : '');
+  replacePlaceholder_(body, 'SUPPLIER', supplierText);
+  replacePlaceholder_(body, 'DATE', dateText);
 
   doc.saveAndClose();
 }
@@ -352,6 +410,61 @@ function appendRow(sheetName, rowData){
 
 function writeToCell(sheetName, rowIndex, colIndex, value){
   getSheet(sheetName).getRange(rowIndex + 1, colIndex + 1).setValue(value);
+}
+
+function extractByFieldMap_(issue, mapKey) {
+  const data = {};
+  FIELD_MAPS[mapKey].forEach(field => {
+    data[field.key] = field.extract(issue);
+  });
+  return data;
+}
+
+function formatPeso_(n) {
+  const neg = n < 0;
+  let s = Math.abs(n).toFixed(2);
+  if (!DOC_CONFIG.KEEP_CENTAVOS_WHEN_ZERO && /\.00$/.test(s)) s = s.slice(0, -3);
+  const parts = s.split('.');
+  parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return (neg ? '-' : '') + 'P' + parts.join('.');
+}
+
+function replacePlaceholder_(container, key, value) {
+  const safe = String(value ?? '').replace(/[\\$]/g, '\\$&');
+  container.replaceText('\\{\\{' + key + '\\}\\}', safe);
+}
+
+function findTableWith_(body, marker) {
+  const tables = body.getTables();
+  for (let i = 0; i < tables.length; i++) {
+    if (tables[i].getText().indexOf(marker) !== -1) return tables[i];
+  }
+  return null;
+}
+
+function findRowIndex_(table, marker) {
+  for (let r = 0; r < table.getNumRows(); r++) {
+    if (table.getRow(r).getText().indexOf(marker) !== -1) return r;
+  }
+  throw new Error('Template row not found: ' + marker);
+}
+
+function writeCell_(cell, lines, size, gapAfterLast) {
+  cell.clear();
+  cell.setPaddingTop(0).setPaddingBottom(0).setPaddingLeft(0).setPaddingRight(0);
+  lines.forEach((line, i) => {
+    const p = i === 0 ? cell.getChild(0).asParagraph() : cell.appendParagraph('');
+    p.setText(line);
+    p.setFontFamily(DOC_CONFIG.FONT).setFontSize(size).setBold(true).setLineSpacing(1)
+      .setSpacingBefore(0).setSpacingAfter(i === lines.length - 1 ? gapAfterLast : 0)
+      .setAlignment(DocumentApp.HorizontalAlignment.LEFT);
+  });
+}
+
+function formatLongDate_(iso) {
+  const M = ['JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'];
+  const p = iso.split('-').map(Number);
+  return `${M[p[1] - 1]} ${String(p[2]).padStart(2, '0')}, ${p[0]}`;
 }
 
 function testLocal() {
