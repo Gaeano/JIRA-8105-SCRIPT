@@ -279,6 +279,7 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     specs.forEach(s => lines.push(s.toUpperCase()));
 
     const serials = formatField(l.serial_numbers);
+    if (serials) lines.push(`${DOC_CONFIG.SN_LABEL} ${serials}`);
 
     items.push({
       lines,
@@ -358,9 +359,6 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
 /** HELPERS */
 function jsonResponse(obj){ return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
 
-// Late filing = Date Received falls in a year before the current year (Manila time).
-// Jira date fields arrive as "YYYY-MM-DD", so the year is read from the string
-// directly to avoid timezone shifts. Empty dates are not flagged.
 function isLateFiling(dateReceived){
   if (!dateReceived) return false;
   const receivedYear = Number(String(dateReceived).slice(0, 4));
@@ -473,5 +471,4 @@ function testLocal() {
   console.log('Connection OK (200)');
 
   populateSheetWithIssueData(issue, sheetNameForIssue(issue));
-
 }
