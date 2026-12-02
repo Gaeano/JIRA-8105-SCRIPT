@@ -155,11 +155,17 @@ function populateSheetWithIssueData(issueData, sheetName) {
   const rowData = [];
   const coreValues = [];
   let hashColIndex = -1;
+  let summaryColIndex = -1; // [ADDED] Track summary column to preserve leading zeros
+
   fieldMap.forEach(field => {
     if (field.key === "row_hash") {
       hashColIndex = field.col;
       rowData[field.col] = ""; // Placeholder for now; will compute after core values are collected
       return;
+    }
+
+    if (field.key === "summary") {
+      summaryColIndex = field.col; // [ADDED]
     }
 
     let val = field.extract(issueData);
@@ -174,6 +180,11 @@ function populateSheetWithIssueData(issueData, sheetName) {
     // 2. Handle Single Objects (e.g., Jira Single-Select or User/Asset objects)
     else if (val && typeof val === 'object' && !(val instanceof Date)) {
       val = val.value ?? val.name ?? JSON.stringify(val);
+    }
+
+    // [ADDED] Keep summary strictly as a string so leading zeros are never dropped
+    if (field.key === "summary" && val !== null && val !== undefined) {
+      val = String(val).trim();
     }
 
     rowData[field.col] = val ?? "";
@@ -192,10 +203,15 @@ function populateSheetWithIssueData(issueData, sheetName) {
 
   // 3. Insert if new, or overwrite the existing row in one batch write
   if (existingRowIndex === -1) {
-    appendRow(sheetName, rowData);
+    // [CHANGED] Replaced appendRow() with getRange().setNumberFormat("@").setValues()
+    // so Google Sheets treats summary as Plain Text and keeps leading zeros
+    const targetRow = sheet.getLastRow() + 1;
+    if (summaryColIndex !== -1) {
+      sheet.getRange(targetRow, summaryColIndex + 1).setNumberFormat("@");
+    }
+    sheet.getRange(targetRow, 1, 1, rowData.length).setValues([rowData]);
     console.log(`[${sheetName}] Appended new row for ${issueData.key}`);
     return;
-
   } 
   
   //get existing rowhash
@@ -215,6 +231,10 @@ function populateSheetWithIssueData(issueData, sheetName) {
     rowData[11] = existingRow[11]; // subtasks_ready
   }
 
+  // [ADDED] Format summary cell as Plain Text before overwriting so leading zeros stay intact
+  if (summaryColIndex !== -1) {
+    sheet.getRange(existingRowIndex + 1, summaryColIndex + 1).setNumberFormat("@");
+  }
   sheet.getRange(existingRowIndex + 1, 1, 1, rowData.length).setValues([rowData]);
   console.log(`[${sheetName}] Updated row for ${issueData.key} (new hash: ${newHash})`);
 }
@@ -348,10 +368,10 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
   const dateText = /^\d{4}-\d{2}-\d{2}$/.test(receivedIso) ? formatLongDate_(receivedIso) : '';
 
   replacePlaceholder_(body, 'TOTAL', formatPeso_(totalVal));
-  replacePlaceholder_(body, 'SI_NO', p.jira_issue_key); // or formatField(p.summary)
+  replacePlaceholder_(body, 'SI_NO', formatField(p.summary));
   replacePlaceholder_(body, 'LATE_FILING', p.is_late_filing ? 'LATE FILING' : '');
   replacePlaceholder_(body, 'SUPPLIER', supplierText);
-  replacePlaceholder_(body, 'DATE', dateText);
+  replacePlaceholder_(body, 'DATE', dateText);  
 
   doc.saveAndClose();
 }
