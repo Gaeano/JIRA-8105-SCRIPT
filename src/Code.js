@@ -203,8 +203,7 @@ function populateSheetWithIssueData(issueData, sheetName) {
 
   // 3. Insert if new, or overwrite the existing row in one batch write
   if (existingRowIndex === -1) {
-    // [CHANGED] Replaced appendRow() with getRange().setNumberFormat("@").setValues()
-    // so Google Sheets treats summary as Plain Text and keeps leading zeros
+    
     const targetRow = sheet.getLastRow() + 1;
     if (summaryColIndex !== -1) {
       sheet.getRange(targetRow, summaryColIndex + 1).setNumberFormat("@");
@@ -420,10 +419,6 @@ function getSheetData(sheetName){
 function findRowByIssueKey(sheetName, issueKey){
   const data = getSheetData(sheetName);
   return data.findIndex(row => row[0] === issueKey);
-}
-
-function appendRow(sheetName, rowData){
-  getSheet(sheetName).appendRow(rowData);
 }
 
 function writeToCell(sheetName, rowIndex, colIndex, value){
