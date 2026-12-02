@@ -28,6 +28,9 @@ const DOC_CONFIG = {
   TIMEZONE: 'Asia/Manila'
 };
 
+// Jira field that receives the generated Google Doc link (looked up by name, not ID)
+const JIRA_DOC_LINK_FIELD_NAME = "Generated Docs Link";
+
 function doPost(e) {
   try {
     const payload = JSON.parse(e.postData.contents);
@@ -65,13 +68,19 @@ function doPost(e) {
       const alreadyGenerated = parentRow[8] === true || parentRow[8] === "TRUE";
 
       if (!alreadyGenerated) {
+        // Resolve columns before creating the doc, so a missing header can't leave an unrecorded doc
+        const docGeneratedCol = findColumnByHeader_(SHEETS.PARENT, "doc_generated");
+        const docUrlCol = findColumnByHeader_(SHEETS.PARENT, "generated_doc_url");
+
         const newDocFile = generatePermitFromTemplate(issue.key);
         populatePermitDoc(newDocFile.getId(), issue, laptopIssues, addonIssues);
 
         docUrl = newDocFile.getUrl();
-        writeToCell(SHEETS.PARENT, parentRowIndex, 8, true);       // doc_generated
+        // Record in the sheet first: if the Jira update fails, a retry won't create a duplicate doc
+        writeToCell(SHEETS.PARENT, parentRowIndex, docGeneratedCol, true);
         writeToCell(SHEETS.PARENT, parentRowIndex, 9, new Date()); // doc_generated_at
-        writeToCell(SHEETS.PARENT, parentRowIndex, 10, docUrl);    // generated_doc_url
+        writeToCell(SHEETS.PARENT, parentRowIndex, docUrlCol, docUrl);
+        writeDocUrlToJira(issue.key, docUrl);
         console.log(`[${SHEETS.PARENT}] Generated and populated PEZA Permit for ${issue.key}: ${docUrl}`);
       } else {
         docUrl = parentRow[10] || null;
@@ -423,6 +432,65 @@ function findRowByIssueKey(sheetName, issueKey){
 
 function writeToCell(sheetName, rowIndex, colIndex, value){
   getSheet(sheetName).getRange(rowIndex + 1, colIndex + 1).setValue(value);
+}
+
+// 0-based column index of a header in row 1 (ignores case, and treats spaces like underscores)
+function findColumnByHeader_(sheetName, headerName){
+  const normalize = h => String(h).trim().toLowerCase().replace(/\s+/g, "_");
+  const index = getSheetData(sheetName)[0].map(normalize).indexOf(normalize(headerName));
+  if (index === -1) throw new Error(`Header "${headerName}" not found in sheet "${sheetName}"`);
+  return index;
+}
+
+// ============ FOR JIRA WRITE-BACK
+function writeDocUrlToJira(issueKey, docUrl){
+  const domain = String(PROPS.JIRA_DOMAIN || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  if (!domain || !PROPS.JIRA_EMAIL || !PROPS.JIRA_API_TOKEN) {
+    throw new Error("Missing JIRA_DOMAIN, JIRA_EMAIL or JIRA_API_TOKEN script property");
+  }
+
+  const issueUrl = `https://${domain}/rest/api/2/issue/${encodeURIComponent(issueKey)}`;
+  const headers = {
+    'Authorization': 'Basic ' + Utilities.base64Encode(`${PROPS.JIRA_EMAIL}:${PROPS.JIRA_API_TOKEN}`),
+    'Accept': 'application/json'
+  };
+
+  const metaResponse = UrlFetchApp.fetch(`${issueUrl}/editmeta`, {
+    method: 'get',
+    headers,
+    muteHttpExceptions: true
+  });
+  const metaCode = metaResponse.getResponseCode();
+  if (metaCode !== 200) {
+    throw new Error(`Jira editmeta failed for ${issueKey}: HTTP ${metaCode} - ${metaResponse.getContentText()}`);
+  }
+
+  const fields = JSON.parse(metaResponse.getContentText()).fields || {};
+  const target = JIRA_DOC_LINK_FIELD_NAME.toLowerCase();
+  const fieldId = Object.keys(fields).find(id => String(fields[id].name || "").trim().toLowerCase() === target);
+  if (!fieldId) {
+    throw new Error(`Field "${JIRA_DOC_LINK_FIELD_NAME}" not found on ${issueKey}: HTTP ${metaCode} - ${metaResponse.getContentText()}`);
+  }
+
+  const putResponse = UrlFetchApp.fetch(issueUrl, {
+    method: 'put',
+    headers,
+    contentType: 'application/json',
+    payload: JSON.stringify({ fields: { [fieldId]: docUrl } }),
+    muteHttpExceptions: true
+  });
+  const putCode = putResponse.getResponseCode();
+  if (putCode !== 204) {
+    throw new Error(`Jira update failed for ${issueKey}: HTTP ${putCode} - ${putResponse.getContentText()}`);
+  }
+}
+
+// Manual test: replace the placeholder with a real invoice issue key before running.
+// This overwrites that issue's "Generated Docs Link" with the dummy URL.
+function testDocLink(){
+  const issueKey = 'SI-0';
+  writeDocUrlToJira(issueKey, 'https://docs.google.com/document/d/DUMMY_DOC_ID/edit');
+  console.log(`Doc link written to ${issueKey}`);
 }
 
 function extractByFieldMap_(issue, mapKey) {
