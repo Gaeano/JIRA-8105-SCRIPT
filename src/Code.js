@@ -493,6 +493,44 @@ function testDocLink(){
   console.log(`Doc link written to ${issueKey}`);
 }
 
+// Run once from the editor to install the edit trigger (safe to run again).
+function setupDocUrlTrigger(){
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'onDocUrlEdit')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('onDocUrlEdit').forSpreadsheet(SPREADSHEET_ID).onEdit().create();
+}
+
+// Pushes manually edited or pasted generated_doc_url cells to Jira.
+// Script writes don't fire edit triggers; doPost calls writeDocUrlToJira itself.
+function onDocUrlEdit(e){
+  const range = e.range;
+  if (range.getSheet().getName() !== SHEETS.PARENT) return;
+
+  const urlCol = findColumnByHeader_(SHEETS.PARENT, "generated_doc_url");
+  if (urlCol + 1 < range.getColumn() || urlCol + 1 > range.getLastColumn()) return;
+
+  const keyCol = findColumnByHeader_(SHEETS.PARENT, "jira_issue_key");
+  const data = getSheetData(SHEETS.PARENT);
+  const errors = [];
+
+  // A paste can cover several rows; rowIndex 0 is the header
+  for (let rowIndex = Math.max(1, range.getRow() - 1); rowIndex < range.getLastRow(); rowIndex++) {
+    const issueKey = String(data[rowIndex]?.[keyCol] ?? "").trim();
+    const docUrl = String(data[rowIndex]?.[urlCol] ?? "").trim();
+    if (!issueKey || !docUrl.startsWith("https://")) continue;
+
+    try {
+      writeDocUrlToJira(issueKey, docUrl);
+      console.log(`Doc link written to ${issueKey}`);
+    } catch (err) {
+      errors.push(err.message);
+    }
+  }
+
+  if (errors.length) throw new Error(errors.join("\n"));
+}
+
 function extractByFieldMap_(issue, mapKey) {
   const data = {};
   FIELD_MAPS[mapKey].forEach(field => {
