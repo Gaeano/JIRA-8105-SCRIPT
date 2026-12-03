@@ -29,7 +29,7 @@ const DOC_CONFIG = {
 };
 
 // Jira field that receives the generated Google Doc link (looked up by name, not ID)
-const JIRA_DOC_LINK_FIELD_NAME = "Generated Docs Link";
+const JIRA_DOC_LINK_FIELD_NAME = "Generated Doc Link";
 
 function doPost(e) {
   try {
@@ -486,7 +486,7 @@ function writeDocUrlToJira(issueKey, docUrl){
 }
 
 // Manual test: replace the placeholder with a real invoice issue key before running.
-// This overwrites that issue's "Generated Docs Link" with the dummy URL.
+// This overwrites that issue's "Generated Doc Link" with the dummy URL.
 function testDocLink(){
   const issueKey = 'SI-0';
   writeDocUrlToJira(issueKey, 'https://docs.google.com/document/d/DUMMY_DOC_ID/edit');
