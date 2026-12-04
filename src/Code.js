@@ -524,7 +524,7 @@ function onDocUrlEdit(e){
       writeDocUrlToJira(issueKey, docUrl);
       console.log(`Doc link written to ${issueKey}`);
     } catch (err) {
-      errors.push(err.message);
+      errors.push(err);
     }
   }
 
