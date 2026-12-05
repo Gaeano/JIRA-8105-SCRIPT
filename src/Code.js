@@ -59,6 +59,8 @@ const ISSUE_TYPE_TO_SHEET = {
 
 let cachedSpreadsheet_ = null;
 
+const LOCK_TIMEOUT_MS = 4 * 60 * 1000;
+
 const JIRA_DOC_LINK_FIELD_NAME = "Generated Doc Link";
 
 function doPost(e) {
@@ -81,7 +83,26 @@ function doPost(e) {
   }
 }
 
+// one run at a time, so overlapping webhooks can't duplicate rows, docs or versions
 function processIssue(issueKey) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_TIMEOUT_MS)) {
+    throw new Error(`Timed out waiting for another sync to finish; ${issueKey} was not processed`);
+  }
+
+  try {
+    return processIssueLocked_(issueKey);
+  } finally {
+    // commit pending sheet writes before the next run reads them
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
+  }
+}
+
+function processIssueLocked_(issueKey) {
   const issue = fetchJiraIssue(issueKey);
   const sheetName = sheetNameForIssue(issue);
   const parentResult = populateSheetWithIssueData(issue, sheetName);
