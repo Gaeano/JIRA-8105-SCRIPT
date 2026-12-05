@@ -400,7 +400,7 @@ function generatePermitFromTemplate(rawSi, versionLabel){
   const templateFile = DriveApp.getFileById(PROPS.TEMPLATE_DOC_ID);
   const outputFolder = DriveApp.getFolderById(PROPS.OUTPUT_FOLDER_ID);
   const safeSi = String(rawSi).replace(/^SI[#\-\s]*/i, '').replace(/[^a-zA-Z0-9-_]/g, '_');
-  const fileName = `PEZA8105_SI-${safeSi}_${versionLabel}`;
+  const fileName = `SI-${safeSi}_PEZA8105`;
 
   return templateFile.makeCopy(fileName, outputFolder);
 }
