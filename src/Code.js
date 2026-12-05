@@ -9,6 +9,7 @@ const SHEETS = {
 }
 
 const PARENT_COLS = {
+  IS_LATE_FILING: 7,
   DOC_GENERATED: 8,
   DOC_GENERATED_AT: 9,
   GENERATED_DOC_URL: 10,
@@ -59,6 +60,8 @@ const ISSUE_TYPE_TO_SHEET = {
 
 let cachedSpreadsheet_ = null;
 
+const LOCK_TIMEOUT_MS = 4 * 60 * 1000;
+
 const JIRA_DOC_LINK_FIELD_NAME = "Generated Doc Link";
 
 function doPost(e) {
@@ -81,7 +84,26 @@ function doPost(e) {
   }
 }
 
+// one run at a time, so overlapping webhooks can't duplicate rows, docs or versions
 function processIssue(issueKey) {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_TIMEOUT_MS)) {
+    throw new Error(`Timed out waiting for another sync to finish; ${issueKey} was not processed`);
+  }
+
+  try {
+    return processIssueLocked_(issueKey);
+  } finally {
+    // commit pending sheet writes before the next run reads them
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
+  }
+}
+
+function processIssueLocked_(issueKey) {
   const issue = fetchJiraIssue(issueKey);
   const sheetName = sheetNameForIssue(issue);
   const parentResult = populateSheetWithIssueData(issue, sheetName);
@@ -114,7 +136,7 @@ function processIssue(issueKey) {
   const parentColCount = Math.max(FIELD_MAPS.PARENT.length, PARENT_COLS.VERSION + 1);
   const parentRow = parentSheet.getRange(parentRowIndex + 1, 1, 1, parentColCount).getValues()[0];
 
-  const alreadyGenerated = parentRow[PARENT_COLS.DOC_GENERATED] === true || parentRow[PARENT_COLS.DOC_GENERATED] === "TRUE";
+  const alreadyGenerated = isTrue_(parentRow[PARENT_COLS.DOC_GENERATED]);
   const currentVersion = parseInt(String(parentRow[PARENT_COLS.VERSION] || "0").replace(/^v/i, ""), 10) || 0;
   const shouldGenerate = !alreadyGenerated || parentResult.changed || anySubtaskChanged;
 
@@ -146,7 +168,8 @@ function processIssue(issueKey) {
   try {
     const siNumber = formatSiNumber_(issue.fields?.summary, issue.key);
     newDocFile = generatePermitFromTemplate(siNumber, versionLabel);
-    popResult = populatePermitDoc(newDocFile.getId(), issue, laptopIssues, addonIssues);
+    const isLate = isTrue_(parentRow[PARENT_COLS.IS_LATE_FILING]);
+    popResult = populatePermitDoc(newDocFile.getId(), issue, laptopIssues, addonIssues, isLate);
   } catch (docErr) {
     const errMsg = docErr instanceof Error ? docErr.message : String(docErr);
     parentSheet.getRange(parentRowIndex + 1, PARENT_COLS.SYNC_ERROR + 1).setValue(`Doc error: ${errMsg}`);
@@ -267,6 +290,12 @@ function populateSheetWithIssueData(issueData, sheetName) {
   let hashColIndex = -1;
   let summaryColIndex = -1; 
 
+  const existingRow = existingRowIndex === -1
+    ? null
+    : sheet.getRange(existingRowIndex + 1, 1, 1, rowData.length).getValues()[0];
+  const alreadyFiled = sheetName === SHEETS.PARENT && existingRow !== null
+    && isTrue_(existingRow[PARENT_COLS.DOC_GENERATED]);
+
   fieldMap.forEach(field => {
     colByKey[field.key] = field.col;
 
@@ -279,7 +308,10 @@ function populateSheetWithIssueData(issueData, sheetName) {
       summaryColIndex = field.col; 
     }
 
-    let val = field.extract(issueData);
+    // lateness is decided at first filing; later edits or re-syncs keep it
+    let val = field.key === "is_late_filing" && alreadyFiled
+      ? isTrue_(existingRow[field.col])
+      : field.extract(issueData);
 
     // handle arrays with multiple select options
     if (Array.isArray(val)) {
@@ -329,7 +361,6 @@ function populateSheetWithIssueData(issueData, sheetName) {
   } 
   
   //get existing rowhash
-  const existingRow = sheet.getRange(existingRowIndex + 1, 1, 1, rowData.length).getValues()[0];
   const existingHash = hashColIndex !== -1 ? existingRow[hashColIndex] : "";
 
   //compare the newly computed hash and the existing hash to see if there are any changes
@@ -375,7 +406,7 @@ function generatePermitFromTemplate(rawSi, versionLabel){
   return templateFile.makeCopy(fileName, outputFolder);
 }
 
-function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = []) {
+function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = [], isLate = false) {
   const doc = DocumentApp.openById(docId);
   const body = doc.getBody();
 
@@ -450,7 +481,7 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
   const siText = formatSiNumber_(p.summary, p.jira_issue_key);
   const footerParagraphs = [{ text: siText, bold: true }];
 
-  if (p.is_late_filing) {
+  if (isLate) {
     footerParagraphs.push({ text: 'LATE FILING', bold: true });
   }
 
@@ -807,6 +838,10 @@ function toNum_(val, fallback = 0) {
 }
 
 function jsonResponse(obj){ return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
+
+function isTrue_(val){
+  return val === true || val === "TRUE";
+}
 
 function isLateFiling(dateReceived){
   if (!dateReceived) return false;
