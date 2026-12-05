@@ -66,7 +66,7 @@ const JIRA_DOC_LINK_FIELD_NAME = "Generated Doc Link";
 
 function doPost(e) {
   try {
-    const payload = JSON.parse(e.postData.contents);
+    const payload = JSON.parse(e.postData.contents); //fetches the entire thing and does not hold the details needed (tells us what specific issue to look at)
 
     if (payload.token !== PROPS.WEBHOOK_SECRET) return jsonResponse({ status: 'error', message: 'unauthorized'});
     
@@ -275,17 +275,16 @@ function formatField_(val) {
   return String(val).trim();
 }
 
-//inside the parent function it should have an if else function of what issue type in order to populate the correct sheet tab
 function populateSheetWithIssueData(issueData, sheetName) {
   const sheet = getSheet(sheetName);
   const existingRowIndex = findRowByIssueKey(sheetName, issueData.key);
 
-  const mapKey = Object.keys(SHEETS).find(k => SHEETS[k] === sheetName);
-  const fieldMap = FIELD_MAPS[mapKey];
+  const mapKey = Object.keys(SHEETS).find(k => SHEETS[k] === sheetName); //converts the sheets object to an array to loop and correctly find the correct key map to use 
+  const fieldMap = FIELD_MAPS[mapKey]; //initialize the correct field map to use
   if (!fieldMap) throw new Error(`No field map found for sheet: ${sheetName}`);
 
-  const rowData = new Array(fieldMap.length).fill("");
-  const coreValues = [];
+  const rowData = new Array(fieldMap.length).fill(""); // create empty array and use correct field map length
+  const coreValues = []; //define empty core values to include in hashing computation
   const colByKey = {};
   let hashColIndex = -1;
   let summaryColIndex = -1; 
