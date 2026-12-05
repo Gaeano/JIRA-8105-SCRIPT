@@ -8,6 +8,17 @@ const SHEETS = {
   ADDONS: "add-ons"
 }
 
+const PARENT_COLS = {
+  DOC_GENERATED: 8,
+  DOC_GENERATED_AT: 9,
+  GENERATED_DOC_URL: 10,
+  SUBTASKS_READY: 11,
+  LAST_SYNCED_AT: 12,
+  SYNC_ERROR: 13,
+  ROW_HASH: 14,
+  VERSION: 15
+};
+
 const METADATA_KEYS = new Set([
   "doc_generated",
   "doc_generated_at",
@@ -15,20 +26,38 @@ const METADATA_KEYS = new Set([
   "subtasks_ready",
   "last_synced_at",
   "sync_error",
-  "row_hash"
+  "row_hash",
+  "version"
 ])
 
 const DOC_CONFIG = {
-  FONT: 'Times New Roman',
-  DESC_SIZE: 6.5,
-  BATCH_GAP_PT: 6,
-  MAX_ITEMS_PT: 160,    
-  SN_LABEL: 'S/N:',
+  TABLE_FONT: 'Arial',
+  TABLE_SIZE: 6.5,
+  OUTSIDE_FONT: 'Times New Roman',
+  SUPPLIER_SIZE: 8,
+  DATE_SIZE: 9,
+  GROUP_GAP_PT: 7.5,       
+  FIXED_BOX_HEIGHT_PT: 194,
+  MAX_LINES: 23,
+  EST_CHARS_PER_LINE: 60, 
+  ITEMS_ANCHOR: '{{ITEMS_ANCHOR}}',
+  SN_LABEL: 'Serial Number:',
   KEEP_CENTAVOS_WHEN_ZERO: false,
+  HIDE_BORDERS: true, 
+  STRICT_SN_VALIDATION: false,
   TIMEZONE: 'Asia/Manila'
 };
 
-// Jira field that receives the generated Google Doc link (looked up by name, not ID)
+const ISSUE_TYPE_TO_SHEET = {
+  "invoice":     SHEETS.PARENT,
+  "peza permit": SHEETS.PARENT,
+  "machine details":      SHEETS.LAPTOP,
+  "add-on":      SHEETS.ADDONS,
+  "add-ons":     SHEETS.ADDONS
+};
+
+let cachedSpreadsheet_ = null;
+
 const JIRA_DOC_LINK_FIELD_NAME = "Generated Doc Link";
 
 function doPost(e) {
@@ -41,54 +70,9 @@ function doPost(e) {
     if (!issueKey) return jsonResponse({ status: 'error', message: 'missing issue key'});
 
     console.log('Webhook received for issueKey:', issueKey);
+    const result = processIssue(issueKey);
 
-    const issue = fetchJiraIssue(issueKey);
-    const sheetName = sheetNameForIssue(issue);
-    populateSheetWithIssueData(issue, sheetName);
-
-    let docUrl = "";
-
-   if (sheetName === SHEETS.PARENT) {
-      const subtasks = issue.fields?.subtasks || [];
-      const laptopIssues = [];
-      const addonIssues = [];
-
-      subtasks.forEach(sub => {
-        const fullSub = fetchJiraIssue(sub.key);
-        const subSheet = sheetNameForIssue(fullSub);
-        populateSheetWithIssueData(fullSub, subSheet);
-
-        if (subSheet === SHEETS.LAPTOP) laptopIssues.push(fullSub);
-        if (subSheet === SHEETS.ADDONS) addonIssues.push(fullSub);
-      });
-
-      // 3. Check if a permit Doc was already generated for this parent to prevent duplicates
-      const parentRowIndex = findRowByIssueKey(SHEETS.PARENT, issue.key);
-      const parentRow = getSheetData(SHEETS.PARENT)[parentRowIndex];
-      const alreadyGenerated = parentRow[8] === true || parentRow[8] === "TRUE";
-
-      if (!alreadyGenerated) {
-        // Resolve columns before creating the doc, so a missing header can't leave an unrecorded doc
-        const docGeneratedCol = findColumnByHeader_(SHEETS.PARENT, "doc_generated");
-        const docUrlCol = findColumnByHeader_(SHEETS.PARENT, "generated_doc_url");
-
-        const newDocFile = generatePermitFromTemplate(issue.key);
-        populatePermitDoc(newDocFile.getId(), issue, laptopIssues, addonIssues);
-
-        docUrl = newDocFile.getUrl();
-        // Record in the sheet first: if the Jira update fails, a retry won't create a duplicate doc
-        writeToCell(SHEETS.PARENT, parentRowIndex, docGeneratedCol, true);
-        writeToCell(SHEETS.PARENT, parentRowIndex, 9, new Date()); // doc_generated_at
-        writeToCell(SHEETS.PARENT, parentRowIndex, docUrlCol, docUrl);
-        writeDocUrlToJira(issue.key, docUrl);
-        console.log(`[${SHEETS.PARENT}] Generated and populated PEZA Permit for ${issue.key}: ${docUrl}`);
-      } else {
-        docUrl = parentRow[10] || null;
-        console.log(`[${SHEETS.PARENT}] Doc already generated for ${issue.key}. Skipping doc creation.`);
-      }
-    }
-
-    return jsonResponse({ status: 'success', issueKey, sheet: sheetName, docUrl });
+    return jsonResponse({ status: 'success', issueKey, ...result });
 
   } catch (err) {
     console.error('doPost error:', err);
@@ -96,16 +80,111 @@ function doPost(e) {
   }
 }
 
-// Jira issue type name (lowercase) -> sheet tab.
-// Invoice and Peza Permit both land in the parent sheet.
-// An unrecognised type throws an error that includes the actual name.
-const ISSUE_TYPE_TO_SHEET = {
-  "invoice":     SHEETS.PARENT,
-  "peza permit": SHEETS.PARENT,
-  "machine details":      SHEETS.LAPTOP,
-  "add-on":      SHEETS.ADDONS,
-  "add-ons":     SHEETS.ADDONS
-};
+function processIssue(issueKey) {
+  const issue = fetchJiraIssue(issueKey);
+  const sheetName = sheetNameForIssue(issue);
+  const parentResult = populateSheetWithIssueData(issue, sheetName);
+
+  let docUrl = "";
+  let versionLabel = "";
+  let warnings = [];
+
+  if (sheetName !== SHEETS.PARENT) {
+    return { sheet: sheetName, docUrl, version: versionLabel, warning: "" };
+  }
+
+  const subtasks = (issue.fields?.subtasks || []).slice().sort((a, b) => a.key.localeCompare(b.key));
+  const laptopIssues = [];
+  const addonIssues = [];
+  let anySubtaskChanged = false;
+
+  subtasks.forEach(sub => {
+    const fullSub = fetchJiraIssue(sub.key);
+    const subSheet = sheetNameForIssue(fullSub);
+    const subResult = populateSheetWithIssueData(fullSub, subSheet);
+
+    if (subResult.changed) anySubtaskChanged = true;
+    if (subSheet === SHEETS.LAPTOP) laptopIssues.push(fullSub);
+    if (subSheet === SHEETS.ADDONS) addonIssues.push(fullSub);
+  });
+
+  const parentSheet = getSheet(SHEETS.PARENT);
+  const parentRowIndex = parentResult.rowIndex;
+  const parentColCount = Math.max(FIELD_MAPS.PARENT.length, PARENT_COLS.VERSION + 1);
+  const parentRow = parentSheet.getRange(parentRowIndex + 1, 1, 1, parentColCount).getValues()[0];
+
+  const alreadyGenerated = parentRow[PARENT_COLS.DOC_GENERATED] === true || parentRow[PARENT_COLS.DOC_GENERATED] === "TRUE";
+  const currentVersion = parseInt(String(parentRow[PARENT_COLS.VERSION] || "0").replace(/^v/i, ""), 10) || 0;
+  const shouldGenerate = !alreadyGenerated || parentResult.changed || anySubtaskChanged;
+
+  if (!shouldGenerate) {
+    docUrl = parentRow[PARENT_COLS.GENERATED_DOC_URL] || "";
+    versionLabel = parentRow[PARENT_COLS.VERSION] || `v${currentVersion}`;
+    console.log(`[${SHEETS.PARENT}] No changes detected for ${issue.key} (${versionLabel}). Skipping doc creation.`);
+    return { sheet: sheetName, docUrl, version: versionLabel, warning: "" };
+  }
+
+  // validate quantity by comparing to count of S/N
+  const validationIssues = validateSubtasks_(laptopIssues);
+  if (validationIssues.length > 0) {
+    if (DOC_CONFIG.STRICT_SN_VALIDATION) {
+      const abortMsg = `Aborted: ${validationIssues.join(' | ')}`;
+      parentSheet.getRange(parentRowIndex + 1, PARENT_COLS.SYNC_ERROR + 1).setValue(abortMsg);
+      SpreadsheetApp.flush();
+      throw new Error(abortMsg);
+    }
+    warnings.push(...validationIssues);
+  }
+
+  const nextVersion = currentVersion + 1;
+  versionLabel = `v${nextVersion}`;
+
+  let newDocFile;
+  let popResult;
+
+  try {
+    const siNumber = formatSiNumber_(issue.fields?.summary, issue.key);
+    newDocFile = generatePermitFromTemplate(siNumber, versionLabel);
+    popResult = populatePermitDoc(newDocFile.getId(), issue, laptopIssues, addonIssues);
+  } catch (docErr) {
+    const errMsg = docErr instanceof Error ? docErr.message : String(docErr);
+    parentSheet.getRange(parentRowIndex + 1, PARENT_COLS.SYNC_ERROR + 1).setValue(`Doc error: ${errMsg}`);
+    SpreadsheetApp.flush();
+    throw docErr;
+  }
+
+  docUrl = newDocFile.getUrl();
+  if (popResult.overflowWarning) warnings.push(popResult.overflowWarning);
+
+  const combinedWarning = warnings.join(' | ');
+  const now = new Date();
+
+  parentSheet.getRange(parentRowIndex + 1, PARENT_COLS.DOC_GENERATED + 1, 1, 8).setValues([[
+    true,
+    now,
+    docUrl,
+    subtasks.length > 0,
+    now,
+    combinedWarning,
+    parentRow[PARENT_COLS.ROW_HASH],
+    versionLabel
+  ]]);
+  SpreadsheetApp.flush();
+
+  try {
+    writeDocUrlToJira(issue.key, docUrl);
+  } catch (jiraErr) {
+    const errMsg = jiraErr instanceof Error ? jiraErr.message : String(jiraErr);
+    parentSheet.getRange(parentRowIndex + 1, PARENT_COLS.SYNC_ERROR + 1).setValue(`Jira write-back error: ${errMsg}`);
+    SpreadsheetApp.flush();
+    throw jiraErr;
+  }
+
+  console.log(`[${SHEETS.PARENT}] Generated ${versionLabel} for ${issue.key}: ${docUrl}`);
+  if (combinedWarning) console.warn(`[${SHEETS.PARENT}] ${combinedWarning}`);
+
+  return { sheet: sheetName, docUrl, version: versionLabel, warning: combinedWarning };
+}
 
 function sheetNameForIssue(issue) {
   const typeName = issue.fields?.issuetype?.name;
@@ -114,16 +193,26 @@ function sheetNameForIssue(issue) {
   return sheetName;
 }
 
-function fetchJiraIssue(issueKey) {
-  const url = `${PROPS.JIRA_DOMAIN}/rest/api/3/issue/${encodeURIComponent(issueKey)}`;
-  const authHeader = `Basic ` + Utilities.base64Encode(`${PROPS.JIRA_EMAIL}:${PROPS.JIRA_API_TOKEN}`);
+function normalizeJiraBaseUrl_() {
+  const domain = String(PROPS.JIRA_DOMAIN || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+  if (!domain || !PROPS.JIRA_EMAIL || !PROPS.JIRA_API_TOKEN) {
+    throw new Error("Missing JIRA_DOMAIN, JIRA_EMAIL, or JIRA_API_TOKEN script property");
+  }
+  return `https://${domain}`;
+}
 
+function jiraAuthHeaders_() {
+  return {
+    'Authorization': 'Basic ' + Utilities.base64Encode(`${PROPS.JIRA_EMAIL}:${PROPS.JIRA_API_TOKEN}`),
+    'Accept': 'application/json'
+  };
+}
+
+function fetchJiraIssue(issueKey) {
+  const url = `${normalizeJiraBaseUrl_()}/rest/api/3/issue/${encodeURIComponent(issueKey)}`;
   const response = UrlFetchApp.fetch(url, {
     method: 'get',
-    headers: {
-      'Authorization': authHeader,
-      'Accept': 'application/json'
-    },
+    headers: jiraAuthHeaders_(),
     muteHttpExceptions: true
   });
 
@@ -134,8 +223,6 @@ function fetchJiraIssue(issueKey) {
   return JSON.parse(response.getContentText());
 }
 
-// Jira rich-text (ADF) fields arrive as objects; plain text fields as strings.
-// Returns plain text either way so callers can safely split/trim.
 function toPlainText(val) {
   if (val === null || val === undefined) return "";
   if (typeof val === 'string') return val;
@@ -150,31 +237,45 @@ function toPlainText(val) {
   return String(val);
 }
 
+function formatField_(val) {
+  if (val === null || val === undefined) return "";
+  if (Array.isArray(val)) {
+    return val
+      .map(item => (item && typeof item === 'object' ? (item.value ?? item.name ?? toPlainText(item)) : item))
+      .filter(Boolean)
+      .join(', ');
+  }
+  if (typeof val === 'object') {
+    return val.value ?? val.name ?? toPlainText(val).trim();
+  }
+  return String(val).trim();
+}
+
 //inside the parent function it should have an if else function of what issue type in order to populate the correct sheet tab
 function populateSheetWithIssueData(issueData, sheetName) {
   const sheet = getSheet(sheetName);
   const existingRowIndex = findRowByIssueKey(sheetName, issueData.key);
 
-  // Match sheetName ("parent item") back to its key in SHEETS ("PARENT")
   const mapKey = Object.keys(SHEETS).find(k => SHEETS[k] === sheetName);
   const fieldMap = FIELD_MAPS[mapKey];
   if (!fieldMap) throw new Error(`No field map found for sheet: ${sheetName}`);
 
-  // 2. Build the row array in exact column order using each field's extract() function
-  const rowData = [];
+  const rowData = new Array(fieldMap.length).fill("");
   const coreValues = [];
+  const colByKey = {};
   let hashColIndex = -1;
-  let summaryColIndex = -1; // [ADDED] Track summary column to preserve leading zeros
+  let summaryColIndex = -1; 
 
   fieldMap.forEach(field => {
+    colByKey[field.key] = field.col;
+
     if (field.key === "row_hash") {
       hashColIndex = field.col;
-      rowData[field.col] = ""; // Placeholder for now; will compute after core values are collected
       return;
     }
 
     if (field.key === "summary") {
-      summaryColIndex = field.col; // [ADDED]
+      summaryColIndex = field.col; 
     }
 
     let val = field.extract(issueData);
@@ -182,16 +283,15 @@ function populateSheetWithIssueData(issueData, sheetName) {
     // handle arrays with multiple select options
     if (Array.isArray(val)) {
       val = val
-        .map(item => (item && typeof item === 'object' ? (item.value ?? item.name ?? JSON.stringify(item)) : item))
+        .map(item => (item && typeof item === 'object' ? (item.value ?? item.name ?? toPlainText(item)) : item))
         .filter(Boolean)
         .join(', ');
     } 
-    // 2. Handle Single Objects (e.g., Jira Single-Select or User/Asset objects)
+    // handle Single Objects (e.g., Jira Single-Select or User/Asset objects)
     else if (val && typeof val === 'object' && !(val instanceof Date)) {
-      val = val.value ?? val.name ?? JSON.stringify(val);
+      val = val.value ?? val.name ?? toPlainText(val).trim();
     }
 
-    // [ADDED] Keep summary strictly as a string so leading zeros are never dropped
     if (field.key === "summary" && val !== null && val !== undefined) {
       val = String(val).trim();
     }
@@ -203,6 +303,11 @@ function populateSheetWithIssueData(issueData, sheetName) {
       coreValues.push(rowData[field.col]);
     }
   });
+
+  if (sheetName === SHEETS.PARENT) {
+    const subKeys = (issueData.fields?.subtasks || []).map(s => s.key).sort();
+    coreValues.push(subKeys);
+  }
 
   // Compute the row hash based on core values and store it in the designated column
   const newHash = computeRowHash(coreValues);
@@ -219,192 +324,222 @@ function populateSheetWithIssueData(issueData, sheetName) {
     }
     sheet.getRange(targetRow, 1, 1, rowData.length).setValues([rowData]);
     console.log(`[${sheetName}] Appended new row for ${issueData.key}`);
-    return;
+    return { changed: true, rowIndex: targetRow - 1 };
   } 
   
   //get existing rowhash
-  const existingRow = getSheetData(sheetName)[existingRowIndex];
+  const existingRow = sheet.getRange(existingRowIndex + 1, 1, 1, rowData.length).getValues()[0];
   const existingHash = hashColIndex !== -1 ? existingRow[hashColIndex] : "";
 
   //compare the newly computed hash and the existing hash to see if there are any changes
   if (existingHash === newHash) {
     console.log(`[${sheetName}] No changes for ${issueData.key} (hash unchanged). Skipping.`);
-    return;
+    return { changed: false, rowIndex: existingRowIndex };
   }
 
   if (sheetName === SHEETS.PARENT) {
-    rowData[8] = existingRow[8];   // doc_generated
-    rowData[9] = existingRow[9];   // doc_generated_at
-    rowData[10] = existingRow[10]; // generated_doc_url
-    rowData[11] = existingRow[11]; // subtasks_ready
+    ["doc_generated", "doc_generated_at", "generated_doc_url", "subtasks_ready", "version"].forEach(key => {
+      const col = colByKey[key];
+      if (col !== undefined) rowData[col] = existingRow[col];
+    });
   }
 
-  // [ADDED] Format summary cell as Plain Text before overwriting so leading zeros stay intact
   if (summaryColIndex !== -1) {
     sheet.getRange(existingRowIndex + 1, summaryColIndex + 1).setNumberFormat("@");
   }
   sheet.getRange(existingRowIndex + 1, 1, 1, rowData.length).setValues([rowData]);
   console.log(`[${sheetName}] Updated row for ${issueData.key} (new hash: ${newHash})`);
+  return { changed: true, rowIndex: existingRowIndex };
 }
 
+function validateSubtasks_(laptopIssues) {
+  const issues = [];
+  laptopIssues.forEach(laptop => {
+    const l = extractByFieldMap_(laptop, 'LAPTOP');
+    const qty = toNum_(l.quantity, 0);
+    const snCount = parseList_(l.serial_numbers).length;
+    if (qty > 0 && snCount !== qty) {
+      issues.push(`${laptop.key}: Qty=${qty} but found ${snCount} S/N(s)`);
+    }
+  });
+  return issues;
+}
 
-function generatePermitFromTemplate(parentIssueKey){
-  const templateID = PROPS.TEMPLATE_DOC_ID;
-  const outputFolderId = PROPS.OUTPUT_FOLDER_ID;
+function generatePermitFromTemplate(rawSi, versionLabel){
+  const templateFile = DriveApp.getFileById(PROPS.TEMPLATE_DOC_ID);
+  const outputFolder = DriveApp.getFolderById(PROPS.OUTPUT_FOLDER_ID);
+  const safeSi = String(rawSi).replace(/^SI#?\s*/i, '').replace(/[^a-zA-Z0-9-_]/g, '_');
+  const fileName = `PEZA8105_SI-${safeSi}_${versionLabel}`;
 
-  const templateFile = DriveApp.getFileById(templateID);
-  const outputFolder = DriveApp.getFolderById(outputFolderId);
-
-  return templateFile.makeCopy(`${parentIssueKey}`, outputFolder);
-
+  return templateFile.makeCopy(fileName, outputFolder);
 }
 
 function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = []) {
   const doc = DocumentApp.openById(docId);
   const body = doc.getBody();
 
-  // Helper to unwrap Jira dropdowns, arrays, and rich-text (ADF) objects
-  const formatField = (val) => {
-    if (val === null || val === undefined) return "";
-    if (Array.isArray(val)) {
-      return val
-        .map(item => (item && typeof item === 'object' ? (item.value ?? item.name ?? toPlainText(item)) : item))
-        .filter(Boolean)
-        .join(', ');
-    }
-    if (typeof val === 'object') {
-      return val.value ?? val.name ?? toPlainText(val).trim();
-    }
-    return String(val).trim();
-  };
-
-  const toNum = (val, fallback = 0) => {
-    const n = parseFloat(String(val ?? '').replace(/,/g, ''));
-    return isNaN(n) ? fallback : n;
-  };
-
-  const items = [];
+  const p = extractByFieldMap_(parentIssue, 'PARENT');
+  const rowConfigs = [];
   let computedTotal = 0;
 
+  // --- 1. Machine Details rows ---
   laptopIssues.forEach(laptop => {
     const l = extractByFieldMap_(laptop, 'LAPTOP');
-    const qty = toNum(l.quantity, 1);
-    const unitPrice = toNum(l.unit_price, 0);
-    const amount = Math.round ((qty * unitPrice + Number.EPSILON) * 100) / 100;
-    computedTotal += amount;
-
-    const lines = [formatField(l.summary).toUpperCase()].filter(Boolean);
-    const specs = [
-      formatField(l.processor),
-      formatField(l.ram),
-      formatField(l.storage),
-      formatField(l.graphics),
-      formatField(l.display),
-      formatField(l.os),
-      formatField(l["Computer Peripherals"]),
-    ].filter(Boolean);
-
-    specs.forEach(s => lines.push(s.toUpperCase()));
-
-    const serials = formatField(l.serial_numbers);
-    if (serials) lines.push(`${DOC_CONFIG.SN_LABEL} ${serials}`);
-
-    items.push({
-      lines,
-      qty: String(qty),
-      unit: formatField(l.item_type).toUpperCase(),
-      price: formatPeso_(unitPrice),
-      amt: formatPeso_(amount),
-    });
-  });
-
-  addonIssues.forEach(addon => {
-    const a = extractByFieldMap_(addon, 'ADDONS');
-    const qty = toNum(a.quantity, 1);
-    const unitPrice = toNum(a.unit_price, 0);
+    const qty = toNum_(l.quantity, 1);
+    const unitPrice = toNum_(l.unit_price, 0);
     const amount = Math.round((qty * unitPrice + Number.EPSILON) * 100) / 100;
     computedTotal += amount;
 
-    items.push({
-      lines: [formatField(a.summary).toUpperCase()],
+    // Comma-separated specs; null optional fields (graphics, display, os, peripherals) are skipped cleanly
+    const specParts = [
+      formatField_(l.summary),
+      formatField_(l.processor),
+      formatField_(l.ram),
+      formatField_(l.storage),
+      formatField_(l.graphics),
+      formatField_(l.display),
+      formatField_(l.os),
+      formatField_(l["Computer Peripherals"])
+    ].filter(Boolean).map(s => s.toUpperCase());
+
+    const descParagraphs = [];
+    if (specParts.length > 0) {
+      descParagraphs.push({ text: specParts.join(', '), bold: false });
+    }
+
+    const serialList = parseList_(l.serial_numbers);
+    if (serialList.length > 0) {
+      descParagraphs.push({
+        text: `${DOC_CONFIG.SN_LABEL} ${serialList.join(', ')}`,
+        bold: true
+      });
+    }
+
+    rowConfigs.push({
+      descParagraphs,
       qty: String(qty),
-      unit: formatField(a.item_type).toUpperCase(),
+      unit: formatField_(l.item_type).toUpperCase() || 'PC',
       price: formatPeso_(unitPrice),
-      amt: formatPeso_(amount)
+      amt: formatPeso_(amount),
+      gapAfter: DOC_CONFIG.GROUP_GAP_PT,
+      vAlign: DocumentApp.VerticalAlignment.TOP
     });
   });
 
-  const table = findTableWith_(body, '{{ITEM_DESC}}');
-  const tIdx = findRowIndex_(table, '{{ITEM_DESC}}');
-  const tmplRow = table.getRow(tIdx).copy();
+  // --- 2. Add-ons rows (skipped completely when empty) ---
+  addonIssues.forEach((addon, idx) => {
+    const a = extractByFieldMap_(addon, 'ADDONS');
+    const qty = toNum_(a.quantity, 1);
+    const unitPrice = toNum_(a.unit_price, 0);
+    const amount = Math.round((qty * unitPrice + Number.EPSILON) * 100) / 100;
+    computedTotal += amount;
 
-  items.forEach((_, i) => table.insertTableRow(tIdx + i, tmplRow.copy()));
-  table.removeRow(tIdx + items.length);
+    const isLastAddon = idx === addonIssues.length - 1;
 
-  items.forEach((it, i) => {
-    const row = table.getRow(tIdx + i);
-    writeCell_(row.getCell(1), it.lines, DOC_CONFIG.DESC_SIZE, DOC_CONFIG.BATCH_GAP_PT);
-    writeCell_(row.getCell(2), [it.qty], 10, 0);
-    writeCell_(row.getCell(3), [it.unit], 8, 0);
-    writeCell_(row.getCell(4), [it.price], 8, 0);
-    writeCell_(row.getCell(5), [it.amt], 7.5, 0);
+    rowConfigs.push({
+      descParagraphs: [{ text: formatField_(a.summary).toUpperCase(), bold: false }],
+      qty: String(qty),
+      unit: formatField_(a.item_type).toUpperCase(),
+      price: formatPeso_(unitPrice),
+      amt: formatPeso_(amount),
+      gapAfter: isLastAddon ? DOC_CONFIG.GROUP_GAP_PT : 0,
+      vAlign: DocumentApp.VerticalAlignment.TOP
+    });
   });
 
-  let usedPt = 0;
-  items.forEach(it => {
-    const wrappedLines = it.lines.reduce((sum, line) => sum + Math.max(1, Math.ceil(line.length / 45)), 0);
-    usedPt += (wrappedLines * DOC_CONFIG.DESC_SIZE * 1.2) + DOC_CONFIG.BATCH_GAP_PT;
+  // --- 3. Footer row (SI# + conditional LATE FILING + bottom-aligned Total) ---
+  const hasItems = laptopIssues.length > 0 || addonIssues.length > 0;
+  const totalVal = hasItems ? computedTotal : toNum_(p.total_price, 0);
+  const siText = formatSiNumber_(p.summary, p.jira_issue_key);
+  const footerParagraphs = [{ text: siText, bold: true }];
+
+  if (p.is_late_filing) {
+    footerParagraphs.push({ text: 'LATE FILING', bold: true });
+  }
+
+  rowConfigs.push({
+    descParagraphs: footerParagraphs,
+    qty: '',
+    unit: '',
+    price: 'Total:',
+    amt: formatPeso_(totalVal),
+    gapAfter: 0,
+    vAlign: DocumentApp.VerticalAlignment.BOTTOM
   });
 
-  const spacerIdx = findRowIndex_(table, '{{SPACER}}');
-  const spacerRow = table.getRow(spacerIdx);
-  spacerRow.replaceText('\\{\\{SPACER\\}\\}', '');
-  spacerRow.setMinimumHeight(Math.max(0, Math.round(DOC_CONFIG.MAX_ITEMS_PT - usedPt)));
+  // --- 4. Populate Nested Table & Lock Outer Cell Height ---
+  const { outerTable, outerRow, outerCell, innerTable } = findNestedItemsTable_(body, DOC_CONFIG.ITEMS_ANCHOR);
 
-  // Parent fields
-  const p = extractByFieldMap_(parentIssue, 'PARENT');
-  const totalVal = (p.total_price !== null && p.total_price !== undefined && p.total_price !== "")
-    ? toNum(p.total_price, computedTotal)
-    : computedTotal;
+  if (DOC_CONFIG.FIXED_BOX_HEIGHT_PT) {
+    outerRow.setMinimumHeight(DOC_CONFIG.FIXED_BOX_HEIGHT_PT);
+  }
+  outerCell.setPaddingTop(0).setPaddingBottom(0).setPaddingLeft(0).setPaddingRight(0);
+  outerCell.setVerticalAlignment(DocumentApp.VerticalAlignment.TOP);
 
+  cleanOuterCellParagraphs_(outerCell);
+
+  const tIdx = findRowIndex_(innerTable, DOC_CONFIG.ITEMS_ANCHOR);
+  const tmplRow = innerTable.getRow(tIdx).copy();
+
+  rowConfigs.forEach((_, i) => innerTable.insertTableRow(tIdx + i, tmplRow.copy()));
+  innerTable.removeRow(tIdx + rowConfigs.length);
+
+  rowConfigs.forEach((cfg, i) => {
+    const row = innerTable.getRow(tIdx + i);
+
+    clearCell_(row.getCell(0));
+    writeStyledCell_(row.getCell(1), cfg.descParagraphs, cfg.gapAfter, cfg.vAlign);
+    writeStyledCell_(row.getCell(2), cfg.qty   ? [{ text: cfg.qty,   bold: true }] : [], 0, cfg.vAlign);
+    writeStyledCell_(row.getCell(3), cfg.unit  ? [{ text: cfg.unit,  bold: true }] : [], 0, cfg.vAlign);
+    writeStyledCell_(row.getCell(4), cfg.price ? [{ text: cfg.price, bold: true }] : [], 0, cfg.vAlign);
+    writeStyledCell_(row.getCell(5), cfg.amt   ? [{ text: cfg.amt,   bold: true }] : [], 0, cfg.vAlign);
+  });
+
+  if (DOC_CONFIG.HIDE_BORDERS) {
+    outerTable.setBorderWidth(0);
+    innerTable.setBorderWidth(0);
+  }
+
+  // --- 5. Below-Table Fields (Preserving Fixed Spacing) ---
   const supplierText = [
-    formatField(p.supplier_name),
-    formatField(p.supplier_address)
+    formatField_(p.supplier_name),
+    formatField_(p.supplier_address)
   ].filter(Boolean).join(', ').toUpperCase();
 
   const receivedIso = p.date_received ? String(p.date_received).slice(0, 10) : '';
   const dateText = /^\d{4}-\d{2}-\d{2}$/.test(receivedIso) ? formatLongDate_(receivedIso) : '';
 
-  replacePlaceholder_(body, 'TOTAL', formatPeso_(totalVal));
-  replacePlaceholder_(body, 'SI_NO', formatField(p.summary));
-  replacePlaceholder_(body, 'LATE_FILING', p.is_late_filing ? 'LATE FILING' : '');
-  replacePlaceholder_(body, 'SUPPLIER', supplierText);
-  replacePlaceholder_(body, 'DATE', dateText);  
+  replacePlaceholderWithStyle_(body, 'SUPPLIER', supplierText, DOC_CONFIG.OUTSIDE_FONT, DOC_CONFIG.SUPPLIER_SIZE);
+  replacePlaceholderWithStyle_(body, 'DATE',     dateText,     DOC_CONFIG.OUTSIDE_FONT, DOC_CONFIG.DATE_SIZE);
 
   doc.saveAndClose();
-}
 
-/** HELPERS */
-function jsonResponse(obj){ return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
+  const estLines = estimateLines_(rowConfigs);
+  const overflowWarning = estLines > DOC_CONFIG.MAX_LINES
+    ? `Warning: Estimated ~${estLines} lines (exceeds ${DOC_CONFIG.MAX_LINES}-line box). Check alignment before printing.`
+    : '';
 
-function isLateFiling(dateReceived){
-  if (!dateReceived) return false;
-  const receivedYear = Number(String(dateReceived).slice(0, 4));
-  const currentYear = Number(Utilities.formatDate(new Date(), "Asia/Manila", "yyyy"));
-  return receivedYear < currentYear;
+  return { estimatedLines: estLines, overflowWarning };
 }
+// ============================================================================
+// HELPERS HELPERS HELPERS HELPERS HELPERS HELPERSHELPERS HELPERS HELPERS
+// ============================================================================
 
 // ============ ROW HASHING
 function computeRowHash(values) {
-  const normalized = values
-    .map(val => {
-      if (val === null || val === undefined) return "";
-      if (val instanceof Date) return val.toISOString();
-      return String(val).trim();
-    })
-    .join("|");
+  const normalized = values.map(val => {
+    if (val === null || val === undefined) return "";
+    if (val instanceof Date) return val.toISOString();
+    if (Array.isArray(val)) return val;
+    return String(val).trim();
+  });
 
-  const digest = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, normalized);
+  const digest = Utilities.computeDigest(
+    Utilities.DigestAlgorithm.SHA_256,
+    JSON.stringify(normalized),
+    Utilities.Charset.UTF_8
+  );
+
   return digest
     .map(byte => (byte < 0 ? byte + 256 : byte).toString(16).padStart(2, "0"))
     .join("");
@@ -412,9 +547,16 @@ function computeRowHash(values) {
 
 // ============ FOR SHEETS
 
+function getSpreadsheet_() {
+  if (!cachedSpreadsheet_) {
+    cachedSpreadsheet_ = SpreadsheetApp.openById(SPREADSHEET_ID);
+  }
+  return cachedSpreadsheet_;
+}
+
 //get sheets
 function getSheet(sheetName){
-  const sheet = SpreadsheetApp.openById(SPREADSHEET_ID).getSheetByName(sheetName);
+  const sheet = getSpreadsheet_().getSheetByName(sheetName);
   if(!sheet) throw new Error(`Sheet not found "${sheetName}"`);
   return sheet;
 }
@@ -434,7 +576,6 @@ function writeToCell(sheetName, rowIndex, colIndex, value){
   getSheet(sheetName).getRange(rowIndex + 1, colIndex + 1).setValue(value);
 }
 
-// 0-based column index of a header in row 1 (ignores case, and treats spaces like underscores)
 function findColumnByHeader_(sheetName, headerName){
   const normalize = h => String(h).trim().toLowerCase().replace(/\s+/g, "_");
   const index = getSheetData(sheetName)[0].map(normalize).indexOf(normalize(headerName));
@@ -442,18 +583,18 @@ function findColumnByHeader_(sheetName, headerName){
   return index;
 }
 
+function extractByFieldMap_(issue, mapKey) {
+  const data = {};
+  FIELD_MAPS[mapKey].forEach(field => {
+    data[field.key] = field.extract(issue);
+  });
+  return data;
+}
+
 // ============ FOR JIRA WRITE-BACK
 function writeDocUrlToJira(issueKey, docUrl){
-  const domain = String(PROPS.JIRA_DOMAIN || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
-  if (!domain || !PROPS.JIRA_EMAIL || !PROPS.JIRA_API_TOKEN) {
-    throw new Error("Missing JIRA_DOMAIN, JIRA_EMAIL or JIRA_API_TOKEN script property");
-  }
-
-  const issueUrl = `https://${domain}/rest/api/2/issue/${encodeURIComponent(issueKey)}`;
-  const headers = {
-    'Authorization': 'Basic ' + Utilities.base64Encode(`${PROPS.JIRA_EMAIL}:${PROPS.JIRA_API_TOKEN}`),
-    'Accept': 'application/json'
-  };
+  const issueUrl = `${normalizeJiraBaseUrl_()}/rest/api/2/issue/${encodeURIComponent(issueKey)}`;
+  const headers = jiraAuthHeaders_();
 
   const metaResponse = UrlFetchApp.fetch(`${issueUrl}/editmeta`, {
     method: 'get',
@@ -469,7 +610,7 @@ function writeDocUrlToJira(issueKey, docUrl){
   const target = JIRA_DOC_LINK_FIELD_NAME.toLowerCase();
   const fieldId = Object.keys(fields).find(id => String(fields[id].name || "").trim().toLowerCase() === target);
   if (!fieldId) {
-    throw new Error(`Field "${JIRA_DOC_LINK_FIELD_NAME}" not found on ${issueKey}: HTTP ${metaCode} - ${metaResponse.getContentText()}`);
+    throw new Error(`Field "${JIRA_DOC_LINK_FIELD_NAME}" not found on ${issueKey}`);
   }
 
   const putResponse = UrlFetchApp.fetch(issueUrl, {
@@ -480,20 +621,11 @@ function writeDocUrlToJira(issueKey, docUrl){
     muteHttpExceptions: true
   });
   const putCode = putResponse.getResponseCode();
-  if (putCode !== 204) {
+  if (putCode < 200 || putCode >= 300) {
     throw new Error(`Jira update failed for ${issueKey}: HTTP ${putCode} - ${putResponse.getContentText()}`);
   }
 }
 
-// Manual test: replace the placeholder with a real invoice issue key before running.
-// This overwrites that issue's "Generated Doc Link" with the dummy URL.
-function testDocLink(){
-  const issueKey = 'SI-0';
-  writeDocUrlToJira(issueKey, 'https://docs.google.com/document/d/DUMMY_DOC_ID/edit');
-  console.log(`Doc link written to ${issueKey}`);
-}
-
-// Run once from the editor to install the edit trigger (safe to run again).
 function setupDocUrlTrigger(){
   ScriptApp.getProjectTriggers()
     .filter(t => t.getHandlerFunction() === 'onDocUrlEdit')
@@ -501,8 +633,6 @@ function setupDocUrlTrigger(){
   ScriptApp.newTrigger('onDocUrlEdit').forSpreadsheet(SPREADSHEET_ID).onEdit().create();
 }
 
-// Pushes manually edited or pasted generated_doc_url cells to Jira.
-// Script writes don't fire edit triggers; doPost calls writeDocUrlToJira itself.
 function onDocUrlEdit(e){
   const range = e.range;
   if (range.getSheet().getName() !== SHEETS.PARENT) return;
@@ -514,7 +644,6 @@ function onDocUrlEdit(e){
   const data = getSheetData(SHEETS.PARENT);
   const errors = [];
 
-  // A paste can cover several rows; rowIndex 0 is the header
   for (let rowIndex = Math.max(1, range.getRow() - 1); rowIndex < range.getLastRow(); rowIndex++) {
     const issueKey = String(data[rowIndex]?.[keyCol] ?? "").trim();
     const docUrl = String(data[rowIndex]?.[urlCol] ?? "").trim();
@@ -531,13 +660,152 @@ function onDocUrlEdit(e){
   if (errors.length) throw new Error(errors.join("\n"));
 }
 
-function extractByFieldMap_(issue, mapKey) {
-  const data = {};
-  FIELD_MAPS[mapKey].forEach(field => {
-    data[field.key] = field.extract(issue);
-  });
-  return data;
+function findRowIndex_(table, marker) {
+  for (let r = 0; r < table.getNumRows(); r++) {
+    if (table.getRow(r).getText().indexOf(marker) !== -1) return r;
+  }
+  throw new Error('Template row not found: ' + marker);
 }
+
+// ============ FOR DOCS
+function findNestedItemsTable_(body, marker) {
+  const tables = body.getTables();
+  for (let t = 0; t < tables.length; t++) {
+    const outerTable = tables[t];
+    for (let r = 0; r < outerTable.getNumRows(); r++) {
+      const outerRow = outerTable.getRow(r);
+      for (let c = 0; c < outerRow.getNumCells(); c++) {
+        const outerCell = outerRow.getCell(c);
+        for (let k = 0; k < outerCell.getNumChildren(); k++) {
+          const child = outerCell.getChild(k);
+          if (child.getType() === DocumentApp.ElementType.TABLE) {
+            const innerTable = child.asTable();
+            if (innerTable.getText().indexOf(marker) !== -1) {
+              return { outerTable, outerRow, outerCell, innerTable };
+            }
+          }
+        }
+      }
+    }
+  }
+  throw new Error(`Nested table containing "${marker}" not found. Check template setup.`);
+}
+
+function cleanOuterCellParagraphs_(cell) {
+  for (let i = cell.getNumChildren() - 1; i >= 0; i--) {
+    const child = cell.getChild(i);
+    if (child.getType() !== DocumentApp.ElementType.PARAGRAPH) continue;
+
+    const p = child.asParagraph();
+    if (p.getText().trim() !== '') continue;
+
+    if (i < cell.getNumChildren() - 1) {
+      cell.removeChild(p);
+    } else {
+      p.setFontSize(1).setLineSpacing(1).setSpacingBefore(0).setSpacingAfter(0);
+    }
+  }
+}
+
+function clearCell_(cell) {
+  cell.clear();
+  cell.setPaddingTop(0).setPaddingBottom(0).setPaddingLeft(0).setPaddingRight(0);
+  const p = cell.getChild(0).asParagraph();
+  p.setFontFamily(DOC_CONFIG.TABLE_FONT).setFontSize(DOC_CONFIG.TABLE_SIZE)
+    .setLineSpacing(1).setSpacingBefore(0).setSpacingAfter(0);
+}
+
+function writeStyledCell_(cell, paragraphs, gapAfterLast, vAlign) {
+  cell.clear();
+  cell.setPaddingTop(0).setPaddingBottom(0).setPaddingLeft(0).setPaddingRight(0);
+  cell.setVerticalAlignment(vAlign);
+
+  if (!paragraphs.length) {
+    const emptyP = cell.getChild(0).asParagraph();
+    emptyP.setFontFamily(DOC_CONFIG.TABLE_FONT).setFontSize(DOC_CONFIG.TABLE_SIZE)
+      .setLineSpacing(1).setSpacingBefore(0).setSpacingAfter(0);
+    return;
+  }
+
+  paragraphs.forEach((item, i) => {
+    const p = i === 0 ? cell.getChild(0).asParagraph() : cell.appendParagraph('');
+    p.setText(item.text);
+    p.setFontFamily(DOC_CONFIG.TABLE_FONT)
+      .setFontSize(DOC_CONFIG.TABLE_SIZE)
+      .setBold(Boolean(item.bold))
+      .setForegroundColor('#000000')
+      .setLineSpacing(1)
+      .setSpacingBefore(0)
+      .setSpacingAfter(i === paragraphs.length - 1 ? gapAfterLast : 0)
+      .setAlignment(DocumentApp.HorizontalAlignment.LEFT);
+  });
+}
+
+function replacePlaceholderWithStyle_(container, key, value, fontFamily, fontSize) {
+  const pattern = '\\{\\{' + key + '\\}\\}';
+  const safeVal = String(value ?? '');
+  let found;
+
+  while ((found = container.findText(pattern)) !== null) {
+    const textEl = found.getElement().asText();
+    const start = found.getStartOffset();
+    const end = found.getEndOffsetInclusive();
+
+    textEl.deleteText(start, end);
+    if (safeVal.length > 0) {
+      const endIdx = start + safeVal.length - 1;
+      textEl.insertText(start, safeVal);
+      textEl.setFontFamily(start, endIdx, fontFamily);
+      textEl.setFontSize(start, endIdx, fontSize);
+      textEl.setForegroundColor(start, endIdx, '#000000');
+    }
+  }
+}
+
+function estimateLines_(rowConfigs) {
+  let lines = 0;
+  rowConfigs.forEach(cfg => {
+    cfg.descParagraphs.forEach(p => {
+      lines += Math.max(1, Math.ceil(p.text.length / DOC_CONFIG.EST_CHARS_PER_LINE));
+    });
+    if (cfg.gapAfter > 0) lines += 1;
+  });
+  return lines;
+}
+
+function formatSiNumber_(summary, fallbackKey) {
+  const raw = formatField_(summary) || String(fallbackKey || '');
+  const stripped = raw.replace(/^SI#?\s*/i, '');
+  return `SI#${stripped}`;
+}
+
+function parseList_(val) {
+  return toPlainText(val)
+    .split(/[\r\n,]+/)
+    .map(s => s.trim())
+    .filter(Boolean);
+}
+
+function toNum_(val, fallback = 0) {
+  const n = parseFloat(String(val ?? '').replace(/,/g, ''));
+  return isNaN(n) ? fallback : n;
+}
+
+function jsonResponse(obj){ return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
+
+function isLateFiling(dateReceived){
+  if (!dateReceived) return false;
+  const receivedYear = Number(String(dateReceived).slice(0, 4));
+  const currentYear = Number(Utilities.formatDate(new Date(), DOC_CONFIG.TIMEZONE, "yyyy"));
+  return receivedYear < currentYear;
+}
+
+function formatLongDate_(iso) {
+  const M = ['JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'];
+  const p = iso.split('-').map(Number);
+  return `${M[p[1] - 1]} ${String(p[2]).padStart(2, '0')}, ${p[0]}`;
+}
+
 
 function formatPeso_(n) {
   const neg = n < 0;
@@ -548,48 +816,7 @@ function formatPeso_(n) {
   return (neg ? '-' : '') + 'P' + parts.join('.');
 }
 
-function replacePlaceholder_(container, key, value) {
-  const safe = String(value ?? '').replace(/[\\$]/g, '\\$&');
-  container.replaceText('\\{\\{' + key + '\\}\\}', safe);
-}
-
-function findTableWith_(body, marker) {
-  const tables = body.getTables();
-  for (let i = 0; i < tables.length; i++) {
-    if (tables[i].getText().indexOf(marker) !== -1) return tables[i];
-  }
-  return null;
-}
-
-function findRowIndex_(table, marker) {
-  for (let r = 0; r < table.getNumRows(); r++) {
-    if (table.getRow(r).getText().indexOf(marker) !== -1) return r;
-  }
-  throw new Error('Template row not found: ' + marker);
-}
-
-function writeCell_(cell, lines, size, gapAfterLast) {
-  cell.clear();
-  cell.setPaddingTop(0).setPaddingBottom(0).setPaddingLeft(0).setPaddingRight(0);
-  lines.forEach((line, i) => {
-    const p = i === 0 ? cell.getChild(0).asParagraph() : cell.appendParagraph('');
-    p.setText(line);
-    p.setFontFamily(DOC_CONFIG.FONT).setFontSize(size).setBold(true).setLineSpacing(1)
-      .setSpacingBefore(0).setSpacingAfter(i === lines.length - 1 ? gapAfterLast : 0)
-      .setAlignment(DocumentApp.HorizontalAlignment.LEFT);
-  });
-}
-
-function formatLongDate_(iso) {
-  const M = ['JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'];
-  const p = iso.split('-').map(Number);
-  return `${M[p[1] - 1]} ${String(p[2]).padStart(2, '0')}, ${p[0]}`;
-}
-
 function testLocal() {
-  const issueKey = 'SI-17';
-  const issue = fetchJiraIssue(issueKey);
-  console.log('Connection OK (200)');
-
-  populateSheetWithIssueData(issue, sheetNameForIssue(issue));
+  const result = processIssue('SI-17');
+  console.log('Test result:', JSON.stringify(result));
 }
