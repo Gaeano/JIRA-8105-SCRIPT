@@ -9,6 +9,7 @@ const SHEETS = {
 }
 
 const PARENT_COLS = {
+  IS_LATE_FILING: 7,
   DOC_GENERATED: 8,
   DOC_GENERATED_AT: 9,
   GENERATED_DOC_URL: 10,
@@ -36,8 +37,9 @@ const DOC_CONFIG = {
   OUTSIDE_FONT: 'Times New Roman',
   SUPPLIER_SIZE: 8,
   DATE_SIZE: 9,
-  GROUP_GAP_PT: 7.5,       
-  FIXED_BOX_HEIGHT_PT: 194,
+  GROUP_GAP_PT: 7.5,      
+  COMPACT_GAP_PT: 3, 
+  FIXED_BOX_HEIGHT_PT: null,
   MAX_LINES: 23,
   EST_CHARS_PER_LINE: 60, 
   ITEMS_ANCHOR: '{{ITEMS_ANCHOR}}',
@@ -57,6 +59,8 @@ const ISSUE_TYPE_TO_SHEET = {
 };
 
 let cachedSpreadsheet_ = null;
+
+const LOCK_TIMEOUT_MS = 4 * 60 * 1000;
 
 const JIRA_DOC_LINK_FIELD_NAME = "Generated Doc Link";
 
@@ -80,9 +84,28 @@ function doPost(e) {
   }
 }
 
+// one run at a time, so overlapping webhooks can't duplicate rows, docs or versions
 function processIssue(issueKey) {
-  const issue = fetchJiraIssue(issueKey); //fetch the stand alone issue(invoice)
-  const sheetName = sheetNameForIssue(issue); //compares the received issue name and the sheet names to know which sheet to populate
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_TIMEOUT_MS)) {
+    throw new Error(`Timed out waiting for another sync to finish; ${issueKey} was not processed`);
+  }
+
+  try {
+    return processIssueLocked_(issueKey);
+  } finally {
+    // commit pending sheet writes before the next run reads them
+    try {
+      SpreadsheetApp.flush();
+    } finally {
+      lock.releaseLock();
+    }
+  }
+}
+
+function processIssueLocked_(issueKey) {
+  const issue = fetchJiraIssue(issueKey);
+  const sheetName = sheetNameForIssue(issue);
   const parentResult = populateSheetWithIssueData(issue, sheetName);
 
   let docUrl = "";
@@ -113,7 +136,7 @@ function processIssue(issueKey) {
   const parentColCount = Math.max(FIELD_MAPS.PARENT.length, PARENT_COLS.VERSION + 1);
   const parentRow = parentSheet.getRange(parentRowIndex + 1, 1, 1, parentColCount).getValues()[0];
 
-  const alreadyGenerated = parentRow[PARENT_COLS.DOC_GENERATED] === true || parentRow[PARENT_COLS.DOC_GENERATED] === "TRUE";
+  const alreadyGenerated = isTrue_(parentRow[PARENT_COLS.DOC_GENERATED]);
   const currentVersion = parseInt(String(parentRow[PARENT_COLS.VERSION] || "0").replace(/^v/i, ""), 10) || 0;
   const shouldGenerate = !alreadyGenerated || parentResult.changed || anySubtaskChanged;
 
@@ -145,7 +168,8 @@ function processIssue(issueKey) {
   try {
     const siNumber = formatSiNumber_(issue.fields?.summary, issue.key);
     newDocFile = generatePermitFromTemplate(siNumber, versionLabel);
-    popResult = populatePermitDoc(newDocFile.getId(), issue, laptopIssues, addonIssues);
+    const isLate = isTrue_(parentRow[PARENT_COLS.IS_LATE_FILING]);
+    popResult = populatePermitDoc(newDocFile.getId(), issue, laptopIssues, addonIssues, isLate);
   } catch (docErr) {
     const errMsg = docErr instanceof Error ? docErr.message : String(docErr);
     parentSheet.getRange(parentRowIndex + 1, PARENT_COLS.SYNC_ERROR + 1).setValue(`Doc error: ${errMsg}`);
@@ -265,6 +289,12 @@ function populateSheetWithIssueData(issueData, sheetName) {
   let hashColIndex = -1;
   let summaryColIndex = -1; 
 
+  const existingRow = existingRowIndex === -1
+    ? null
+    : sheet.getRange(existingRowIndex + 1, 1, 1, rowData.length).getValues()[0];
+  const alreadyFiled = sheetName === SHEETS.PARENT && existingRow !== null
+    && isTrue_(existingRow[PARENT_COLS.DOC_GENERATED]);
+
   fieldMap.forEach(field => {
     colByKey[field.key] = field.col;
 
@@ -277,7 +307,10 @@ function populateSheetWithIssueData(issueData, sheetName) {
       summaryColIndex = field.col; 
     }
 
-    let val = field.extract(issueData);
+    // lateness is decided at first filing; later edits or re-syncs keep it
+    let val = field.key === "is_late_filing" && alreadyFiled
+      ? isTrue_(existingRow[field.col])
+      : field.extract(issueData);
 
     // handle arrays with multiple select options
     if (Array.isArray(val)) {
@@ -314,7 +347,7 @@ function populateSheetWithIssueData(issueData, sheetName) {
     rowData[hashColIndex] = newHash;
   }
 
-  // 3. Insert if new, or overwrite the existing row in one batch write
+  // i nsert if new, or overwrite the existing row in one batch write
   if (existingRowIndex === -1) {
     
     const targetRow = sheet.getLastRow() + 1;
@@ -327,7 +360,6 @@ function populateSheetWithIssueData(issueData, sheetName) {
   } 
   
   //get existing rowhash
-  const existingRow = sheet.getRange(existingRowIndex + 1, 1, 1, rowData.length).getValues()[0];
   const existingHash = hashColIndex !== -1 ? existingRow[hashColIndex] : "";
 
   //compare the newly computed hash and the existing hash to see if there are any changes
@@ -373,7 +405,7 @@ function generatePermitFromTemplate(rawSi, versionLabel){
   return templateFile.makeCopy(fileName, outputFolder);
 }
 
-function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = []) {
+function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = [], isLate = false) {
   const doc = DocumentApp.openById(docId);
   const body = doc.getBody();
 
@@ -381,7 +413,6 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
   const rowConfigs = [];
   let computedTotal = 0;
 
-  // --- 1. Machine Details rows ---
   laptopIssues.forEach(laptop => {
     const l = extractByFieldMap_(laptop, 'LAPTOP');
     const qty = toNum_(l.quantity, 1);
@@ -389,7 +420,6 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     const amount = Math.round((qty * unitPrice + Number.EPSILON) * 100) / 100;
     computedTotal += amount;
 
-    // Comma-separated specs; null optional fields (graphics, display, os, peripherals) are skipped cleanly
     const specParts = [
       formatField_(l.summary),
       formatField_(l.processor),
@@ -425,7 +455,6 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     });
   });
 
-  // --- 2. Add-ons rows (skipped completely when empty) ---
   addonIssues.forEach((addon, idx) => {
     const a = extractByFieldMap_(addon, 'ADDONS');
     const qty = toNum_(a.quantity, 1);
@@ -446,13 +475,12 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     });
   });
 
-  // --- 3. Footer row (SI# + conditional LATE FILING + bottom-aligned Total) ---
   const hasItems = laptopIssues.length > 0 || addonIssues.length > 0;
   const totalVal = hasItems ? computedTotal : toNum_(p.total_price, 0);
   const siText = formatSiNumber_(p.summary, p.jira_issue_key);
   const footerParagraphs = [{ text: siText, bold: true }];
 
-  if (p.is_late_filing) {
+  if (isLate) {
     footerParagraphs.push({ text: 'LATE FILING', bold: true });
   }
 
@@ -465,10 +493,9 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     gapAfter: 0,
     vAlign: DocumentApp.VerticalAlignment.BOTTOM
   });
-
-  // --- 4. Populate Nested Table & Lock Outer Cell Height ---
   const { outerTable, outerRow, outerCell, innerTable } = findNestedItemsTable_(body, DOC_CONFIG.ITEMS_ANCHOR);
 
+  const templateOuterHeight = outerRow.getMinimumHeight();
   if (DOC_CONFIG.FIXED_BOX_HEIGHT_PT) {
     outerRow.setMinimumHeight(DOC_CONFIG.FIXED_BOX_HEIGHT_PT);
   }
@@ -476,6 +503,12 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
   outerCell.setVerticalAlignment(DocumentApp.VerticalAlignment.TOP);
 
   cleanOuterCellParagraphs_(outerCell);
+
+  if (estimateLines_(rowConfigs) > DOC_CONFIG.MAX_LINES - 2) {
+    rowConfigs.forEach(cfg => {
+      if (cfg.gapAfter > 0) cfg.gapAfter = DOC_CONFIG.COMPACT_GAP_PT;
+    });
+  }
 
   const tIdx = findRowIndex_(innerTable, DOC_CONFIG.ITEMS_ANCHOR);
   const tmplRow = innerTable.getRow(tIdx).copy();
@@ -485,6 +518,7 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
 
   rowConfigs.forEach((cfg, i) => {
     const row = innerTable.getRow(tIdx + i);
+    row.setMinimumHeight(0);
 
     clearCell_(row.getCell(0));
     writeStyledCell_(row.getCell(1), cfg.descParagraphs, cfg.gapAfter, cfg.vAlign);
@@ -499,7 +533,12 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     innerTable.setBorderWidth(0);
   }
 
-  // --- 5. Below-Table Fields (Preserving Fixed Spacing) ---
+  console.log('Layout debug:', JSON.stringify({
+    templateOuterHeightPt: templateOuterHeight,
+    innerRowCount: rowConfigs.length,
+    estimatedLines: estimateLines_(rowConfigs)
+  }));
+
   const supplierText = [
     formatField_(p.supplier_name),
     formatField_(p.supplier_address)
@@ -520,6 +559,7 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
 
   return { estimatedLines: estLines, overflowWarning };
 }
+
 // ============================================================================
 // HELPERS HELPERS HELPERS HELPERS HELPERS HELPERSHELPERS HELPERS HELPERS
 // ============================================================================
@@ -689,6 +729,17 @@ function findNestedItemsTable_(body, marker) {
   throw new Error(`Nested table containing "${marker}" not found. Check template setup.`);
 }
 
+function shrinkEmptyParagraph_(p, fontSize = 1) {
+  const attrs = {};
+  attrs[DocumentApp.Attribute.FONT_FAMILY] = DOC_CONFIG.TABLE_FONT;
+  attrs[DocumentApp.Attribute.FONT_SIZE] = fontSize;
+  attrs[DocumentApp.Attribute.LINE_SPACING] = 1;
+  attrs[DocumentApp.Attribute.SPACING_BEFORE] = 0;
+  attrs[DocumentApp.Attribute.SPACING_AFTER] = 0;
+  p.setAttributes(attrs);
+  p.editAsText().setFontSize(fontSize);
+}
+
 function cleanOuterCellParagraphs_(cell) {
   for (let i = cell.getNumChildren() - 1; i >= 0; i--) {
     const child = cell.getChild(i);
@@ -700,7 +751,7 @@ function cleanOuterCellParagraphs_(cell) {
     if (i < cell.getNumChildren() - 1) {
       cell.removeChild(p);
     } else {
-      p.setFontSize(1).setLineSpacing(1).setSpacingBefore(0).setSpacingAfter(0);
+      shrinkEmptyParagraph_(p, 1);
     }
   }
 }
@@ -708,9 +759,7 @@ function cleanOuterCellParagraphs_(cell) {
 function clearCell_(cell) {
   cell.clear();
   cell.setPaddingTop(0).setPaddingBottom(0).setPaddingLeft(0).setPaddingRight(0);
-  const p = cell.getChild(0).asParagraph();
-  p.setFontFamily(DOC_CONFIG.TABLE_FONT).setFontSize(DOC_CONFIG.TABLE_SIZE)
-    .setLineSpacing(1).setSpacingBefore(0).setSpacingAfter(0);
+  shrinkEmptyParagraph_(cell.getChild(0).asParagraph(), 1);
 }
 
 function writeStyledCell_(cell, paragraphs, gapAfterLast, vAlign) {
@@ -719,9 +768,7 @@ function writeStyledCell_(cell, paragraphs, gapAfterLast, vAlign) {
   cell.setVerticalAlignment(vAlign);
 
   if (!paragraphs.length) {
-    const emptyP = cell.getChild(0).asParagraph();
-    emptyP.setFontFamily(DOC_CONFIG.TABLE_FONT).setFontSize(DOC_CONFIG.TABLE_SIZE)
-      .setLineSpacing(1).setSpacingBefore(0).setSpacingAfter(0);
+    shrinkEmptyParagraph_(cell.getChild(0).asParagraph(), 1);
     return;
   }
 
@@ -790,6 +837,10 @@ function toNum_(val, fallback = 0) {
 }
 
 function jsonResponse(obj){ return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
+
+function isTrue_(val){
+  return val === true || val === "TRUE";
+}
 
 function isLateFiling(dateReceived){
   if (!dateReceived) return false;
