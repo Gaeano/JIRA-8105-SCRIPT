@@ -444,6 +444,7 @@ function findColumnByHeader_(sheetName, headerName){
 
 // ============ FOR JIRA WRITE-BACK
 function writeDocUrlToJira(issueKey, docUrl){
+  if (!issueKey) throw new Error(`writeDocUrlToJira called without an issue key (got "${issueKey}")`);
   const domain = String(PROPS.JIRA_DOMAIN || "").trim().replace(/^https?:\/\//i, "").replace(/\/+$/, "");
   if (!domain || !PROPS.JIRA_EMAIL || !PROPS.JIRA_API_TOKEN) {
     throw new Error("Missing JIRA_DOMAIN, JIRA_EMAIL or JIRA_API_TOKEN script property");
@@ -515,7 +516,8 @@ function onDocUrlEdit(e){
   const errors = [];
 
   // A paste can cover several rows; rowIndex 0 is the header
-  for (let rowIndex = Math.max(1, range.getRow() - 1); rowIndex < range.getLastRow(); rowIndex++) {
+  // Sheet row r is data[r - 1]; getLastRow() is inclusive, so the loop must run to getLastRow() - 1
+  for (let rowIndex = Math.max(1, range.getRow() - 1); rowIndex <= range.getLastRow() - 1; rowIndex++) {
     const issueKey = String(data[rowIndex]?.[keyCol] ?? "").trim();
     const docUrl = String(data[rowIndex]?.[urlCol] ?? "").trim();
     if (!issueKey || !docUrl.startsWith("https://")) continue;
