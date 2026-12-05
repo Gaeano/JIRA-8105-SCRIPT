@@ -787,7 +787,7 @@ function writeStyledCell_(cell, paragraphs, gapAfterLast, vAlign) {
   });
 }
 
-function replacePlaceholderWithStyle_(container, key, value, fontFamily, fontSize) {
+function replacePlaceholderWithStyle_(container, key, value, fontFamily, fontSize, isBold = null) {
   const pattern = '\\{\\{' + key + '\\}\\}';
   const safeVal = String(value ?? '');
   let found;
@@ -797,6 +797,9 @@ function replacePlaceholderWithStyle_(container, key, value, fontFamily, fontSiz
     const start = found.getStartOffset();
     const end = found.getEndOffsetInclusive();
 
+    const sampleIdx = Math.min(start + 2, end);
+    const shouldBold = typeof isBold === 'boolean' ? isBold : textEl.isBold(sampleIdx);
+
     textEl.deleteText(start, end);
     if (safeVal.length > 0) {
       const endIdx = start + safeVal.length - 1;
@@ -804,6 +807,7 @@ function replacePlaceholderWithStyle_(container, key, value, fontFamily, fontSiz
       textEl.setFontFamily(start, endIdx, fontFamily);
       textEl.setFontSize(start, endIdx, fontSize);
       textEl.setForegroundColor(start, endIdx, '#000000');
+      if (typeof shouldBold === 'boolean') textEl.setBold(start, endIdx, shouldBold);
     }
   }
 }
