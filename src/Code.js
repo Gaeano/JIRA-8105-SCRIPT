@@ -595,7 +595,6 @@ function extractByFieldMap_(issue, mapKey) {
 function writeDocUrlToJira(issueKey, docUrl){
   const issueUrl = `${normalizeJiraBaseUrl_()}/rest/api/2/issue/${encodeURIComponent(issueKey)}`;
   const headers = jiraAuthHeaders_();
-
   const metaResponse = UrlFetchApp.fetch(`${issueUrl}/editmeta`, {
     method: 'get',
     headers,
