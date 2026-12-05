@@ -368,7 +368,7 @@ function validateSubtasks_(laptopIssues) {
 function generatePermitFromTemplate(rawSi, versionLabel){
   const templateFile = DriveApp.getFileById(PROPS.TEMPLATE_DOC_ID);
   const outputFolder = DriveApp.getFolderById(PROPS.OUTPUT_FOLDER_ID);
-  const safeSi = String(rawSi).replace(/^SI#?\s*/i, '').replace(/[^a-zA-Z0-9-_]/g, '_');
+  const safeSi = String(rawSi).replace(/^SI[#\-\s]*/i, '').replace(/[^a-zA-Z0-9-_]/g, '_');
   const fileName = `PEZA8105_SI-${safeSi}_${versionLabel}`;
 
   return templateFile.makeCopy(fileName, outputFolder);
@@ -572,9 +572,9 @@ function findRowByIssueKey(sheetName, issueKey){
   return data.findIndex(row => row[0] === issueKey);
 }
 
-function writeToCell(sheetName, rowIndex, colIndex, value){
-  getSheet(sheetName).getRange(rowIndex + 1, colIndex + 1).setValue(value);
-}
+// function writeToCell(sheetName, rowIndex, colIndex, value){
+//   getSheet(sheetName).getRange(rowIndex + 1, colIndex + 1).setValue(value);
+// }
 
 function findColumnByHeader_(sheetName, headerName){
   const normalize = h => String(h).trim().toLowerCase().replace(/\s+/g, "_");
@@ -774,7 +774,7 @@ function estimateLines_(rowConfigs) {
 
 function formatSiNumber_(summary, fallbackKey) {
   const raw = formatField_(summary) || String(fallbackKey || '');
-  const stripped = raw.replace(/^SI#?\s*/i, '');
+  const stripped = raw.replace(/^SI[#\-\s]*/i, '');
   return `SI#${stripped}`;
 }
 

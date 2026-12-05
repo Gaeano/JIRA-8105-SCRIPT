@@ -15,7 +15,8 @@ const FIELD_MAPS = {
     { col: 11, key: "subtasks_ready",    extract: ()  => false },
     { col: 12, key: "last_synced_at",    extract: ()  => new Date() },
     { col: 13, key: "sync_error",        extract: ()  => "" },
-    { col: 14, key: "row_hash",          extract: (f) => "" }
+    { col: 14, key: "row_hash",          extract: (f) => "" },
+    { col: 15, key: "version",           extract: () => " "}
   ],
 
   LAPTOP: [
@@ -35,7 +36,7 @@ const FIELD_MAPS = {
     { col: 13, key: "Computer Peripherals", extract: (f) => f.fields.customfield_10159 ?? "" },
     { col: 14, key: "serial_numbers",    extract: (f) => f.fields.customfield_10250 },
     { col: 15, key: "inventory_codes",   extract: (f) => f.fields.customfield_11600 },
-    { col: 16, key: "sn_count",          extract: (f) => toPlainText(f.fields.customfield_10250).split(",").filter(Boolean).length },
+    { col: 16, key: "sn_count",          extract: (f) => parseList_(f.fields.customfield_10250).length },
     { col: 17, key: "last_synced_at",    extract: ()  => new Date() },
     { col: 18, key: "sync_error",        extract: ()  => "" },
     { col: 19, key: "row_hash", extract: () => "" }
