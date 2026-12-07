@@ -162,14 +162,15 @@ function processIssueLocked_(issueKey) {
   const nextVersion = currentVersion + 1;
   versionLabel = `v${nextVersion}`;
 
-  let newDocFile;
+  let docFile;
   let popResult;
 
   try {
     const siNumber = formatSiNumber_(issue.fields?.summary, issue.key);
-    newDocFile = generatePermitFromTemplate(siNumber, versionLabel);
+    const existingDocUrl = String(parentRow[PARENT_COLS.GENERATED_DOC_URL] || "").trim();
+    docFile = getOrResetPermitDoc(siNumber, existingDocUrl);
     const isLate = isTrue_(parentRow[PARENT_COLS.IS_LATE_FILING]);
-    popResult = populatePermitDoc(newDocFile.getId(), issue, laptopIssues, addonIssues, isLate);
+    popResult = populatePermitDoc(docFile.getId(), issue, laptopIssues, addonIssues, isLate);
   } catch (docErr) {
     const errMsg = docErr instanceof Error ? docErr.message : String(docErr);
     parentSheet.getRange(parentRowIndex + 1, PARENT_COLS.SYNC_ERROR + 1).setValue(`Doc error: ${errMsg}`);
@@ -177,7 +178,7 @@ function processIssueLocked_(issueKey) {
     throw docErr;
   }
 
-  docUrl = newDocFile.getUrl();
+  docUrl = docFile.getUrl();
   if (popResult.overflowWarning) warnings.push(popResult.overflowWarning);
 
   const combinedWarning = warnings.join(' | ');
@@ -396,10 +397,10 @@ function validateSubtasks_(laptopIssues) {
   return issues;
 }
 
-function generatePermitFromTemplate(rawSi, versionLabel){
+function generatePermitFromTemplate(rawSi){
   const templateFile = DriveApp.getFileById(PROPS.TEMPLATE_DOC_ID);
   const outputFolder = DriveApp.getFolderById(PROPS.OUTPUT_FOLDER_ID);
-  const safeSi = String(rawSi).replace(/^SI[#\-\s]*/i, '').replace(/[^a-zA-Z0-9-_]/g, '_');
+  const safeSi = toSafeSi(rawSi);
   const fileName = `SI-${safeSi}_PEZA8105`;
 
   return templateFile.makeCopy(fileName, outputFolder);
@@ -584,6 +585,90 @@ function computeRowHash(values) {
     .join("");
 }
 
+function toSafeSi(rawSi){
+  return String (rawSi ?? '')
+    .trim()
+.replace(/^SI[#\-\s]*/i, '')
+    .replace(/[^a-zA-Z0-9-_]/g, '_');
+}
+
+// overwriting helpers
+
+function extractDriveFileId(url){
+  if (!url ) return null;
+  const str = String(url);
+  const match = str.match(/\/d\/([a-zA-Z0-9-_]+)/) || str.match(/[?&]id=([a-zA-Z0-9-_]+)/);
+  return match ? match[1] : null; 
+}
+
+function getOrResetPermitDoc(rawSi, existingDocUrl){
+  const safeSi = toSafeSi(rawSi);
+  const fileName = `SI-${safeSi}_PEZA8105`;
+
+  const existingId = extractDriveFileId(existingDocUrl);
+  if (existingId){
+    try{
+      const existingFile = DriveApp.getFileById(existingId);
+      if (!existingFile.isTrashed()) {
+        if (existingFile.getName() !== fileName) {
+          existingFile.setName(fileName);
+        }
+        resetDocFromTemplate(existingId);
+        return existingFile;
+      }
+    } catch (err){
+      console.warn(`Failed to access existing doc ID ${existingId}: ${err}. Will create a new doc.`);
+    }
+  } 
+
+  return generatePermitFromTemplate(rawSi);
+
+}
+
+
+function resetDocFromTemplate(docId){
+  const templateDoc = DocumentApp.openById(PROPS.TEMPLATE_DOC_ID);
+  const targetDoc = DocumentApp.openById(docId);
+
+  const srcBody = templateDoc.getBody();
+  const dstBody = targetDoc.getBody();
+
+  dstBody.clear();
+
+  const top = srcBody.getMarginTop();
+  const bottom = srcBody.getMarginBottom();
+  const left = srcBody.getMarginLeft();
+  const right = srcBody.getMarginRight();
+  if (top !== null) dstBody.setMarginTop(top);
+  if (bottom !== null) dstBody.setMarginBottom(bottom);
+  if (left !== null) dstBody.setMarginLeft(left);
+  if (right !== null) dstBody.setMarginRight(right);
+
+  const childCount = srcBody.getNumChildren();
+  for (let i = 0; i < childCount; i++) {
+    const child = srcBody.getChild(i).copy();
+    const type = child.getType();
+
+    if (type === DocumentApp.ElementType.PARAGRAPH) {
+      dstBody.appendParagraph(child.asParagraph());
+    } else if (type === DocumentApp.ElementType.TABLE) {
+      dstBody.appendTable(child.asTable());
+    } else if (type === DocumentApp.ElementType.LIST_ITEM) {
+      dstBody.appendListItem(child.asListItem());
+    } else if (type === DocumentApp.ElementType.HORIZONTAL_RULE) {
+      dstBody.appendHorizontalRule();
+    } else if (type === DocumentApp.ElementType.PAGE_BREAK) {
+      dstBody.appendPageBreak();
+    }
+  }
+
+  // Remove the leftover empty paragraph created by dstBody.clear()
+  if (dstBody.getNumChildren() > 1) {
+    dstBody.removeChild(dstBody.getChild(0));
+  }
+
+  targetDoc.saveAndClose();
+}
 // ============ FOR SHEETS
 
 function getSpreadsheet_() {
@@ -861,7 +946,7 @@ function formatLongDate_(iso) {
 
 
 function formatPeso_(n) {
-  const neg = n < 0;
+  const neg = n < 0  ;
   let s = Math.abs(n).toFixed(2);
   if (!DOC_CONFIG.KEEP_CENTAVOS_WHEN_ZERO && /\.00$/.test(s)) s = s.slice(0, -3);
   const parts = s.split('.');
