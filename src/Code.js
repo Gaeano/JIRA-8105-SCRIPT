@@ -43,7 +43,7 @@ const DOC_CONFIG = {
   FIXED_BOX_HEIGHT_PT: null,
   DEFAULT_BOX_HEIGHT_PT: 172.8,
   MAX_LINES: 23,
-  EST_CHAIRS_PER_LINE: 55,
+  EST_CHARS_PER_LINE: 55,
   LINE_HEIGHT_MULTIPLIER: 1.18,
   ROW_CHROME_PT: 2.2,
   TRAILING_PARA_PT: 3,
@@ -511,12 +511,6 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
 
   cleanOuterCellParagraphs_(outerCell);
 
-  if (estimateLines_(rowConfigs) > DOC_CONFIG.MAX_LINES - 2) {
-    rowConfigs.forEach(cfg => {
-      if (cfg.gapAfter > 0) cfg.gapAfter = DOC_CONFIG.COMPACT_GAP_PT;
-    });
-  }
-
   const maxBoxPt = templateOuterHeight || DOC_CONFIG.DEFAULT_BOX_HEIGHT_PT;
   const layout = applyPointBudget_(rowConfigs, maxBoxPt);
 
@@ -532,10 +526,10 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
 
     clearCell_(row.getCell(0));
     writeStyledCell_(row.getCell(1), cfg.descParagraphs, cfg.gapAfter, cfg.vAlign, layout.lineSpacing);
-    writeStyledCell_(row.getCell(2), cfg.qty   ? [{ text: cfg.qty,   bold: true }] : [], 0, cfg.vAlign);
-    writeStyledCell_(row.getCell(3), cfg.unit  ? [{ text: cfg.unit,  bold: true }] : [], 0, cfg.vAlign);
-    writeStyledCell_(row.getCell(4), cfg.price ? [{ text: cfg.price, bold: true }] : [], 0, cfg.vAlign);
-    writeStyledCell_(row.getCell(5), cfg.amt   ? [{ text: cfg.amt,   bold: true }] : [], 0, cfg.vAlign);
+    writeStyledCell_(row.getCell(2), cfg.qty   ? [{ text: cfg.qty,   bold: true }] : [], 0, cfg.vAlign, layout.lineSpacing);
+    writeStyledCell_(row.getCell(3), cfg.unit  ? [{ text: cfg.unit,  bold: true }] : [], 0, cfg.vAlign, layout.lineSpacing);
+    writeStyledCell_(row.getCell(4), cfg.price ? [{ text: cfg.price, bold: true }] : [], 0, cfg.vAlign, layout.lineSpacing);
+    writeStyledCell_(row.getCell(5), cfg.amt   ? [{ text: cfg.amt,   bold: true }] : [], 0, cfg.vAlign, layout.lineSpacing);
   });
 
   if (DOC_CONFIG.HIDE_BORDERS) {
@@ -1051,17 +1045,6 @@ function replacePlaceholderWithStyle_(container, key, value, fontFamily, fontSiz
       if (typeof shouldBold === 'boolean') textEl.setBold(start, endIdx, shouldBold);
     }
   }
-}
-
-function estimateLines_(rowConfigs) {
-  let lines = 0;
-  rowConfigs.forEach(cfg => {
-    cfg.descParagraphs.forEach(p => {
-      lines += Math.max(1, Math.ceil(p.text.length / DOC_CONFIG.EST_CHARS_PER_LINE));
-    });
-    if (cfg.gapAfter > 0) lines += 1;
-  });
-  return lines;
 }
 
 function formatSiNumber_(summary, fallbackKey) {
