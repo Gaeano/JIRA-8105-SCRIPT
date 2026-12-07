@@ -418,14 +418,12 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
 
   const p = extractByFieldMap_(parentIssue, 'PARENT');
   const rowConfigs = [];
-  let computedTotal = 0;
 
   laptopIssues.forEach(laptop => {
     const l = extractByFieldMap_(laptop, 'LAPTOP');
     const qty = toNum_(l.quantity, 1);
     const unitPrice = toNum_(l.unit_price, 0);
     const amount = Math.round((qty * unitPrice + Number.EPSILON) * 100) / 100;
-    computedTotal += amount;
 
     const specParts = [
       formatField_(l.summary),
@@ -467,7 +465,6 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     const qty = toNum_(a.quantity, 1);
     const unitPrice = toNum_(a.unit_price, 0);
     const amount = Math.round((qty * unitPrice + Number.EPSILON) * 100) / 100;
-    computedTotal += amount;
 
     const isLastAddon = idx === addonIssues.length - 1;
 
@@ -483,7 +480,8 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
   });
 
   const hasItems = laptopIssues.length > 0 || addonIssues.length > 0;
-  const totalVal = hasItems ? computedTotal : toNum_(p.total_price, 0);
+  const rawTotal = formatField_(p.total_price);
+  const totalText = rawTotal !== '' ? formatPeso_(toNum_(rawTotal, 0)) : '';
   const siText = formatSiNumber_(p.summary, p.jira_issue_key);
   const footerParagraphs = [{ text: siText, bold: true }];
 
@@ -496,7 +494,7 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     qty: '',
     unit: '',
     price: 'Total:',
-    amt: formatPeso_(totalVal),
+    amt: totalText,
     gapAfter: 0,
     vAlign: DocumentApp.VerticalAlignment.BOTTOM
   });
@@ -1061,7 +1059,7 @@ function parseList_(val) {
 }
 
 function toNum_(val, fallback = 0) {
-  const n = parseFloat(String(val ?? '').replace(/,/g, ''));
+  const n = parseFloat(String(val ?? '').replace(/[₱P,\s]/gi, ''));
   return isNaN(n) ? fallback : n;
 }
 
@@ -1086,12 +1084,12 @@ function formatLongDate_(iso) {
 
 
 function formatPeso_(n) {
-  const neg = n < 0  ;
+  const neg = n < 0;
   let s = Math.abs(n).toFixed(2);
   if (!DOC_CONFIG.KEEP_CENTAVOS_WHEN_ZERO && /\.00$/.test(s)) s = s.slice(0, -3);
   const parts = s.split('.');
   parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  return (neg ? '-' : '') + 'P' + parts.join('.');
+  return (neg ? '-' : '') + '₱' + parts.join('.');
 }
 
 function testLocal() {
