@@ -37,11 +37,17 @@ const DOC_CONFIG = {
   OUTSIDE_FONT: 'Times New Roman',
   SUPPLIER_SIZE: 8,
   DATE_SIZE: 9,
-  GROUP_GAP_PT: 7.5,      
+  GROUP_GAP_PT: 7.5,  
+  MIN_GAP_PT: 1.5,    
   COMPACT_GAP_PT: 3, 
   FIXED_BOX_HEIGHT_PT: null,
+  DEFAULT_BOX_HEIGHT_PT: 172.8,
   MAX_LINES: 23,
-  EST_CHARS_PER_LINE: 60, 
+  EST_CHAIRS_PER_LINE: 55,
+  LINE_HEIGHT_MULTIPLIER: 1.18,
+  ROW_CHROME_PT: 2.2,
+  TRAILING_PARA_PT: 3,
+  SAFETY_BUFFER_PT: 8, 
   ITEMS_ANCHOR: '{{ITEMS_ANCHOR}}',
   SN_LABEL: 'Serial Number:',
   KEEP_CENTAVOS_WHEN_ZERO: false,
@@ -511,6 +517,9 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     });
   }
 
+  const maxBoxPt = templateOuterHeight || DOC_CONFIG.DEFAULT_BOX_HEIGHT_PT;
+  const layout = applyPointBudget_(rowConfigs, maxBoxPt);
+
   const tIdx = findRowIndex_(innerTable, DOC_CONFIG.ITEMS_ANCHOR);
   const tmplRow = innerTable.getRow(tIdx).copy();
 
@@ -522,7 +531,7 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     row.setMinimumHeight(0);
 
     clearCell_(row.getCell(0));
-    writeStyledCell_(row.getCell(1), cfg.descParagraphs, cfg.gapAfter, cfg.vAlign);
+    writeStyledCell_(row.getCell(1), cfg.descParagraphs, cfg.gapAfter, cfg.vAlign, layout.lineSpacing);
     writeStyledCell_(row.getCell(2), cfg.qty   ? [{ text: cfg.qty,   bold: true }] : [], 0, cfg.vAlign);
     writeStyledCell_(row.getCell(3), cfg.unit  ? [{ text: cfg.unit,  bold: true }] : [], 0, cfg.vAlign);
     writeStyledCell_(row.getCell(4), cfg.price ? [{ text: cfg.price, bold: true }] : [], 0, cfg.vAlign);
@@ -537,7 +546,11 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
   console.log('Layout debug:', JSON.stringify({
     templateOuterHeightPt: templateOuterHeight,
     innerRowCount: rowConfigs.length,
-    estimatedLines: estimateLines_(rowConfigs)
+    textLines: layout.textLines,
+    appliedGapPt: layout.gapPt,
+    lineSpacing: layout.lineSpacing,
+    estimatedPt: layout.estimatedPt,
+    budgetPt: maxBoxPt
   }));
 
   const supplierText = [
@@ -553,12 +566,11 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
 
   doc.saveAndClose();
 
-  const estLines = estimateLines_(rowConfigs);
-  const overflowWarning = estLines > DOC_CONFIG.MAX_LINES
-    ? `Warning: Estimated ~${estLines} lines (exceeds ${DOC_CONFIG.MAX_LINES}-line box). Check alignment before printing.`
+  const overflowWarning = layout.estimatedPt > maxBoxPt
+    ? `Warning: Estimated ${layout.estimatedPt}pt exceeds ${maxBoxPt}pt box (${layout.textLines} text lines). Check alignment before printing.`
     : '';
 
-  return { estimatedLines: estLines, overflowWarning };
+  return { estimatedLines: layout.textLines, overflowWarning };
 }
 
 // ============================================================================
@@ -949,7 +961,50 @@ function clearCell_(cell) {
   shrinkEmptyParagraph_(cell.getChild(0).asParagraph(), 1);
 }
 
-function writeStyledCell_(cell, paragraphs, gapAfterLast, vAlign) {
+function applyPointBudget_(rowConfigs, maxBoxPt) {
+  let textLines = 0;
+  let gapCount = 0;
+
+  rowConfigs.forEach(cfg => {
+    cfg.descParagraphs.forEach(p => {
+      textLines += Math.max(1, Math.ceil(p.text.length / DOC_CONFIG.EST_CHARS_PER_LINE));
+    });
+    if (cfg.gapAfter > 0) gapCount += 1;
+  });
+
+  const baseLinePt = DOC_CONFIG.TABLE_SIZE * DOC_CONFIG.LINE_HEIGHT_MULTIPLIER;
+  const borderPt = DOC_CONFIG.HIDE_BORDERS ? 0 : (rowConfigs.length + 1);
+  const overheadPt = (rowConfigs.length * DOC_CONFIG.ROW_CHROME_PT) + borderPt + DOC_CONFIG.TRAILING_PARA_PT;
+  const targetPt = maxBoxPt - DOC_CONFIG.SAFETY_BUFFER_PT;
+
+  let lineSpacing = 1.0;
+  let gapPt = DOC_CONFIG.GROUP_GAP_PT;
+
+  if (gapCount > 0) {
+    const availForGaps = targetPt - (textLines * baseLinePt) - overheadPt;
+    gapPt = Math.min(DOC_CONFIG.GROUP_GAP_PT, Math.max(DOC_CONFIG.MIN_GAP_PT, Math.floor((availForGaps / gapCount) * 10) / 10));
+  }
+
+  let estimatedPt = (textLines * baseLinePt * lineSpacing) + (gapCount * gapPt) + overheadPt;
+  if (estimatedPt > targetPt && textLines > 0) {
+    const neededSpacing = (targetPt - (gapCount * gapPt) - overheadPt) / (textLines * baseLinePt);
+    lineSpacing = Math.max(0.90, Math.min(1.0, Math.floor(neededSpacing * 100) / 100));
+    estimatedPt = (textLines * baseLinePt * lineSpacing) + (gapCount * gapPt) + overheadPt;
+  }
+
+  rowConfigs.forEach(cfg => {
+    if (cfg.gapAfter > 0) cfg.gapAfter = gapPt;
+  });
+
+  return {
+    textLines,
+    gapPt,
+    lineSpacing,
+    estimatedPt: Math.round(estimatedPt * 10) / 10
+  };
+}
+
+function writeStyledCell_(cell, paragraphs, gapAfterLast, vAlign, lineSpacing = 1) {
   cell.clear();
   cell.setPaddingTop(0).setPaddingBottom(0).setPaddingLeft(0).setPaddingRight(0);
   cell.setVerticalAlignment(vAlign);
@@ -966,7 +1021,7 @@ function writeStyledCell_(cell, paragraphs, gapAfterLast, vAlign) {
       .setFontSize(DOC_CONFIG.TABLE_SIZE)
       .setBold(Boolean(item.bold))
       .setForegroundColor('#000000')
-      .setLineSpacing(1)
+      .setLineSpacing(lineSpacing)
       .setSpacingBefore(0)
       .setSpacingAfter(i === paragraphs.length - 1 ? gapAfterLast : 0)
       .setAlignment(DocumentApp.HorizontalAlignment.LEFT);
