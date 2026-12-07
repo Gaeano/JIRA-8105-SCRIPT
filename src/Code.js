@@ -619,14 +619,19 @@ function getOrResetPermitDoc(rawSi, existingDocUrl){
     } catch (err){
       console.warn(`Failed to access existing doc ID ${existingId}: ${err}. Will create a new doc.`);
     }
-  } 
+  }
+  
+
+
+
+
 
   return generatePermitFromTemplate(rawSi);
 
 }
 
 
-function resetDocFromTemplate(docId){
+function resetDocFromTemplate(docId) {
   const templateDoc = DocumentApp.openById(PROPS.TEMPLATE_DOC_ID);
   const targetDoc = DocumentApp.openById(docId);
 
@@ -634,6 +639,11 @@ function resetDocFromTemplate(docId){
   const dstBody = targetDoc.getBody();
 
   dstBody.clear();
+
+  const pageWidth = srcBody.getPageWidth();
+  const pageHeight = srcBody.getPageHeight();
+  if (pageWidth !== null && pageWidth > 0) dstBody.setPageWidth(pageWidth);
+  if (pageHeight !== null && pageHeight > 0) dstBody.setPageHeight(pageHeight);
 
   const top = srcBody.getMarginTop();
   const bottom = srcBody.getMarginBottom();
@@ -646,15 +656,19 @@ function resetDocFromTemplate(docId){
 
   const childCount = srcBody.getNumChildren();
   for (let i = 0; i < childCount; i++) {
-    const child = srcBody.getChild(i).copy();
-    const type = child.getType();
+    const srcChild = srcBody.getChild(i);
+    const copy = srcChild.copy();
+    const type = srcChild.getType();
 
     if (type === DocumentApp.ElementType.PARAGRAPH) {
-      dstBody.appendParagraph(child.asParagraph());
+      const dstP = dstBody.appendParagraph(copy.asParagraph());
+      copyParagraphStyle(srcChild.asParagraph(), dstP);
     } else if (type === DocumentApp.ElementType.TABLE) {
-      dstBody.appendTable(child.asTable());
+      const dstTable = dstBody.appendTable(copy.asTable());
+      copyTableLayout(srcChild.asTable(), dstTable);
     } else if (type === DocumentApp.ElementType.LIST_ITEM) {
-      dstBody.appendListItem(child.asListItem());
+      const dstLi = dstBody.appendListItem(copy.asListItem());
+      copyParagraphStyle(srcChild.asListItem(), dstLi);
     } else if (type === DocumentApp.ElementType.HORIZONTAL_RULE) {
       dstBody.appendHorizontalRule();
     } else if (type === DocumentApp.ElementType.PAGE_BREAK) {
@@ -662,12 +676,100 @@ function resetDocFromTemplate(docId){
     }
   }
 
-  // Remove the leftover empty paragraph created by dstBody.clear()
   if (dstBody.getNumChildren() > 1) {
     dstBody.removeChild(dstBody.getChild(0));
   }
 
   targetDoc.saveAndClose();
+}
+
+
+function copyParagraphStyle(srcP, dstP){
+  const layoutKeys = [
+    DocumentApp.Attribute.LINE_SPACING,
+    DocumentApp.Attribute.SPACING_BEFORE,
+    DocumentApp.Attribute.SPACING_AFTER,
+    DocumentApp.Attribute.HORIZONTAL_ALIGNMENT,
+    DocumentApp.Attribute.INDENT_FIRST_LINE,
+    DocumentApp.Attribute.INDENT_START,
+    DocumentApp.Attribute.INDENT_END,
+  ];
+
+  const srcAttrs = srcP.getAttributes();
+  const dstAttrs = {}; 
+  layoutKeys.forEach(k =>{
+    if (srcAttrs[k] !== null && srcAttrs[k] !== undefined){
+      dstAttrs[k] = srcAttrs[k];
+    }
+  });
+
+  if(srcP.getText() === ''){
+    const srcText = srcP.editAsText();  
+    const fontFamily = srcAttrs[DocumentApp.Attribute.FONT_FAMILY] || srcText.getFontFamily();
+    const fontSize = srcAttrs[DocumentApp.Attribute.FONT_SIZE] || srcText.getFontSize();
+
+    if(fontFamily) dstAttrs[DocumentApp.Attribute.FONT_FAMILY] = fontFamily;
+    if(fontSize) dstAttrs[DocumentApp.Attribute.FONT_SIZE] = fontSize;
+
+    if(Object.keys(dstAttrs).length > 0) dstP.setAttributes(dstAttrs);
+    const dstText = dstP.editAsText();
+    if(fontFamily) dstText.setFontFamily(fontFamily);
+    if(fontSize) dstText.setFontSize(fontSize);
+  } else if (Object.keys(dstAttrs).length > 0){
+    dstP.setAttributes(dstAttrs);
+  }
+}
+
+function copyTableLayout(srcTable, dstTable){
+  const bw = srcTable.getBorderWidth();
+  if (bw !== null ) dstTable.setBorderWidth(bw);
+  const bc = srcTable.getBorderColor();
+  if (bc !== null) dstTable.setBorderColor(bc);
+
+  const numRows = Math.min(srcTable.getNumRows(), dstTable.getNumRows());
+  for(let r = 0; r < numRows; r++){
+    const srcRow = srcTable.getRow(r);
+    const dstRow = dstTable.getRow(r);
+
+    const minH = srcRow.getMinimumHeight();
+    if (minH !== null) dstRow.setMinimumHeight(minH);
+
+    const numCells = Math.min(srcRow.getNumCells(), dstRow.getNumCells());
+    for(let c = 0; c < numCells; c++){
+      if (r === 0) {
+        const colW = srcTable.getColumnWidth(c);
+        if (colW !== null) dstTable.setColumnWidth(c, colW);
+      }
+
+      const srcCell = srcRow.getCell(c);
+      const dstCell = dstRow.getCell(c);
+
+      const cellW = srcCell.getWidth();
+      if (cellW !== null) dstCell.setWidth(cellW);
+      const vAlign = srcCell.getVerticalAlignment();
+      if (vAlign !== null) dstCell.setVerticalAlignment(vAlign);
+
+      const pTop = srcCell.getPaddingTop();
+      const pBot = srcCell.getPaddingBottom();
+      const pLeft = srcCell.getPaddingLeft();
+      const pRight = srcCell.getPaddingRight();
+      if (pTop !== null) dstCell.setPaddingTop(pTop);
+      if (pBot !== null) dstCell.setPaddingBottom(pBot);
+      if (pLeft !== null) dstCell.setPaddingLeft(pLeft);
+      if (pRight !== null) dstCell.setPaddingRight(pRight);
+
+      const childCount = Math.min(srcCell.getNumChildren(), dstCell.getNumChildren());
+      for (let k = 0; k < childCount; k++) {
+        const sChild = srcCell.getChild(k);
+        const dChild = dstCell.getChild(k);
+        if (sChild.getType() === DocumentApp.ElementType.PARAGRAPH){
+          copyParagraphStyle(sChild.asParagraph(), dChild.asParagraph());
+        } else if (sChild.getType() === DocumentApp.ElementType.TABLE){
+          copyTableLayout(sChild.asTable(), dChild.asTable());
+        }
+      }
+    }
+  }
 }
 // ============ FOR SHEETS
 
