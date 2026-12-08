@@ -64,6 +64,13 @@ const LOCK_TIMEOUT_MS = 4 * 60 * 1000;
 
 const JIRA_DOC_LINK_FIELD_NAME = "Generated Doc Link";
 
+// how long an issue must go without a new webhook before its doc is generated (set to 1 for testing)
+const DEBOUNCE_MINUTES = 2;
+const PENDING_PREFIX = "PENDING_";
+const FULFILLED_STATUS = "Fulfilled";
+// stop picking up new entries after this long so one run stays under the 6-minute limit
+const QUEUE_RUN_BUDGET_MS = 4 * 60 * 1000;
+
 function doPost(e) {
   try {
     const payload = JSON.parse(e.postData.contents); //fetches the entire thing and does not hold the details needed (tells us what specific issue to look at)
@@ -74,9 +81,10 @@ function doPost(e) {
     if (!issueKey) return jsonResponse({ status: 'error', message: 'missing issue key'});
 
     console.log('Webhook received for issueKey:', issueKey);
-    const result = processIssue(issueKey);
+    // queue it; processQueue generates once the issue has been quiet for DEBOUNCE_MINUTES
+    PropertiesService.getScriptProperties().setProperty(PENDING_PREFIX + issueKey, String(Date.now()));
 
-    return jsonResponse({ status: 'success', issueKey, ...result });
+    return jsonResponse({ status: 'success', issueKey, queued: true });
 
   } catch (err) {
     console.error('doPost error:', err);
@@ -101,6 +109,63 @@ function processIssue(issueKey) {
       lock.releaseLock();
     }
   }
+}
+
+// run by a time-driven trigger (see setupQueueTrigger)
+function processQueue() {
+  const startedAt = Date.now();
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(LOCK_TIMEOUT_MS)) {
+    console.warn('processQueue: another run holds the lock; will retry on the next trigger');
+    return;
+  }
+
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const cutoff = Date.now() - DEBOUNCE_MINUTES * 60 * 1000;
+    const all = props.getProperties();
+
+    const due = Object.keys(all)
+      .filter(name => name.startsWith(PENDING_PREFIX) && Number(all[name]) <= cutoff)
+      .sort((a, b) => Number(all[a]) - Number(all[b]));
+
+    for (const name of due) {
+      if (Date.now() - startedAt > QUEUE_RUN_BUDGET_MS) {
+        console.log('processQueue: time budget used; remaining entries wait for the next run');
+        break;
+      }
+
+      const issueKey = name.slice(PENDING_PREFIX.length);
+      const queuedAt = all[name];
+
+      try {
+        const issue = fetchJiraIssue(issueKey);
+        const status = String(issue.fields?.status?.name || "").trim();
+
+        if (status.toLowerCase() === FULFILLED_STATUS.toLowerCase()) {
+          const result = processIssueLocked_(issueKey);
+          SpreadsheetApp.flush();
+          console.log(`processQueue: generated for ${issueKey}:`, JSON.stringify(result));
+        } else {
+          console.log(`processQueue: ${issueKey} is "${status}", not ${FULFILLED_STATUS}; dropping it`);
+        }
+      } catch (err) {
+        console.error(`processQueue: failed for ${issueKey}:`, err);
+      } finally {
+        // a webhook that arrived during processing re-queued it with a newer time: keep that one
+        if (props.getProperty(name) === queuedAt) props.deleteProperty(name);
+      }
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function setupQueueTrigger() {
+  ScriptApp.getProjectTriggers()
+    .filter(t => t.getHandlerFunction() === 'processQueue')
+    .forEach(t => ScriptApp.deleteTrigger(t));
+  ScriptApp.newTrigger('processQueue').timeBased().everyMinutes(1).create();
 }
 
 function processIssueLocked_(issueKey) {
