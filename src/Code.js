@@ -502,11 +502,12 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
 
   cleanOuterCellParagraphs_(outerCell);
 
-  if (estimateLines_(rowConfigs) > DOC_CONFIG.MAX_LINES - 2) {
-  rowConfigs.forEach(cfg => {
-    if (cfg.gapAfter > 0) cfg.gapAfter = DOC_CONFIG.COMPACT_GAP_PT;
-  });
-}
+  const effectiveLines = estimateLines_(rowConfigs) + Math.ceil(rowConfigs.length * 0.3);
+  if (effectiveLines >= DOC_CONFIG.MAX_LINES - 3) {
+    rowConfigs.forEach(cfg => {
+      if (cfg.gapAfter > 0) cfg.gapAfter = DOC_CONFIG.COMPACT_GAP_PT;
+    });
+  }
 
   const tIdx = findRowIndex_(innerTable, DOC_CONFIG.ITEMS_ANCHOR);
   const tmplRow = innerTable.getRow(tIdx).copy();
