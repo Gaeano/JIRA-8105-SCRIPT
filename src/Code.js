@@ -76,9 +76,17 @@ function doPost(e) {
     const payload = JSON.parse(e.postData.contents); //fetches the entire thing and does not hold the details needed (tells us what specific issue to look at)
 
     if (payload.token !== PROPS.WEBHOOK_SECRET) return jsonResponse({ status: 'error', message: 'unauthorized'});
-    
-    const issueKey = payload.issueKey;
-    if (!issueKey) return jsonResponse({ status: 'error', message: 'missing issue key'});
+
+    const rawIssueKey = payload.parentKey
+      || payload.issue?.fields?.parent?.key
+      || payload.issueKey
+      || payload.issue?.key;
+    const issueKey = String(rawIssueKey || '').trim();
+
+    if (!issueKey) {
+      console.error('doPost rejected: missing issue key. Top-level payload keys:', Object.keys(payload));
+      return jsonResponse({ status: 'error', message: 'missing issue key' });
+    }
 
     console.log('Webhook received for issueKey:', issueKey);
     // queue it; processQueue generates once the issue has been quiet for DEBOUNCE_MINUTES
@@ -111,7 +119,6 @@ function processIssue(issueKey) {
   }
 }
 
-// run by a time-driven trigger (see setupQueueTrigger)
 function processQueue() {
   const startedAt = Date.now();
   const lock = LockService.getScriptLock();
@@ -129,6 +136,8 @@ function processQueue() {
       .filter(name => name.startsWith(PENDING_PREFIX) && Number(all[name]) <= cutoff)
       .sort((a, b) => Number(all[a]) - Number(all[b]));
 
+    const processedTargets = new Set();
+
     for (const name of due) {
       if (Date.now() - startedAt > QUEUE_RUN_BUDGET_MS) {
         console.log('processQueue: time budget used; remaining entries wait for the next run');
@@ -139,20 +148,36 @@ function processQueue() {
       const queuedAt = all[name];
 
       try {
-        const issue = fetchJiraIssue(issueKey);
+        let issue = fetchJiraIssue(issueKey);
+        let targetKey = issueKey;
+
+        const parentKey = String(issue.fields?.parent?.key || "").trim();
+        if (parentKey) {
+          console.log(`processQueue: ${issueKey} is a subtask of ${parentKey}; resolving to parent`);
+          targetKey = parentKey;
+          if (!processedTargets.has(targetKey)) {
+            issue = fetchJiraIssue(targetKey);
+          }
+        }
+
+        if (processedTargets.has(targetKey)) {
+          console.log(`processQueue: ${targetKey} already processed in this batch; skipping duplicate`);
+          continue;
+        }
+
         const status = String(issue.fields?.status?.name || "").trim();
 
         if (status.toLowerCase() === FULFILLED_STATUS.toLowerCase()) {
-          const result = processIssueLocked_(issueKey);
+          const result = processIssueLocked_(targetKey);
           SpreadsheetApp.flush();
-          console.log(`processQueue: generated for ${issueKey}:`, JSON.stringify(result));
+          processedTargets.add(targetKey);
+          console.log(`processQueue: generated for ${targetKey}:`, JSON.stringify(result));
         } else {
-          console.log(`processQueue: ${issueKey} is "${status}", not ${FULFILLED_STATUS}; dropping it`);
+          console.log(`processQueue: ${targetKey} is "${status}", not ${FULFILLED_STATUS}; dropping it`);
         }
       } catch (err) {
         console.error(`processQueue: failed for ${issueKey}:`, err);
       } finally {
-        // a webhook that arrived during processing re-queued it with a newer time: keep that one
         if (props.getProperty(name) === queuedAt) props.deleteProperty(name);
       }
     }
