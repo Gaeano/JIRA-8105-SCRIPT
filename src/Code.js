@@ -107,7 +107,13 @@ function processIssue(issueKey) {
 }
 
 function processIssueLocked_(issueKey) {
-  const issue = fetchJiraIssue(issueKey);
+  let issue = fetchJiraIssue(issueKey);
+
+  const parentKey = String(issue.fields?.parent?.key || "").trim();
+  if (parentKey) {
+    console.log(`${issueKey} is a subtask of ${parentKey}; resolving to parent`);
+    issue = fetchJiraIssue(parentKey);
+  }
 
   const status = String(issue.fields?.status?.name || "").trim();
   if (status.toLowerCase() !== FULFILLED_STATUS.toLowerCase()) {
@@ -511,16 +517,6 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     gapAfter: 0,
     vAlign: DocumentApp.VerticalAlignment.BOTTOM
   });
-  const { outerTable, outerRow, outerCell, innerTable } = findNestedItemsTable_(body, DOC_CONFIG.ITEMS_ANCHOR);
-
-  const templateOuterHeight = outerRow.getMinimumHeight();
-  if (DOC_CONFIG.FIXED_BOX_HEIGHT_PT) {
-    outerRow.setMinimumHeight(DOC_CONFIG.FIXED_BOX_HEIGHT_PT);
-  }
-  outerCell.setPaddingTop(0).setPaddingBottom(0).setPaddingLeft(0).setPaddingRight(0);
-  outerCell.setVerticalAlignment(DocumentApp.VerticalAlignment.TOP);
-
-  cleanOuterCellParagraphs_(outerCell);
 
   const effectiveLines = estimateLines_(rowConfigs) + Math.ceil(rowConfigs.length * 0.3);
   if (effectiveLines >= DOC_CONFIG.MAX_LINES - 3) {
@@ -529,32 +525,50 @@ function populatePermitDoc(docId, parentIssue, laptopIssues = [], addonIssues = 
     });
   }
 
-  const tIdx = findRowIndex_(innerTable, DOC_CONFIG.ITEMS_ANCHOR);
-  const tmplRow = innerTable.getRow(tIdx).copy();
+  const itemTables = findAllNestedItemsTables_(body, DOC_CONFIG.ITEMS_ANCHOR);
 
-  rowConfigs.forEach((_, i) => innerTable.insertTableRow(tIdx + i, tmplRow.copy()));
-  innerTable.removeRow(tIdx + rowConfigs.length);
+  itemTables.forEach(({ outerTable, outerRow, outerCell, innerTable }, tableIdx) => {
+    const templateOuterHeight = outerRow.getMinimumHeight();
+    if (DOC_CONFIG.FIXED_BOX_HEIGHT_PT) {
+      outerRow.setMinimumHeight(DOC_CONFIG.FIXED_BOX_HEIGHT_PT);
+    }
+    outerCell.setPaddingTop(0).setPaddingBottom(0).setPaddingLeft(0).setPaddingRight(0);
+    outerCell.setVerticalAlignment(DocumentApp.VerticalAlignment.TOP);
 
-  rowConfigs.forEach((cfg, i) => {
-    const row = innerTable.getRow(tIdx + i);
-    row.setMinimumHeight(0);
+    cleanOuterCellParagraphs_(outerCell);
 
-    clearCell_(row.getCell(0));
-    writeStyledCell_(row.getCell(1), cfg.descParagraphs, cfg.gapAfter, cfg.vAlign);
-    writeStyledCell_(row.getCell(2), cfg.qty   ? [{ text: cfg.qty,   bold: true }] : [], 0, cfg.vAlign);
-    writeStyledCell_(row.getCell(3), cfg.unit  ? [{ text: cfg.unit,  bold: true }] : [], 0, cfg.vAlign);
-    writeStyledCell_(row.getCell(4), cfg.price ? [{ text: cfg.price, bold: true }] : [], 0, cfg.vAlign);
-    writeStyledCell_(row.getCell(5), cfg.amt   ? [{ text: cfg.amt,   bold: true }] : [], 0, cfg.vAlign);
+    const tIdx = findRowIndex_(innerTable, DOC_CONFIG.ITEMS_ANCHOR);
+    const tmplRow = innerTable.getRow(tIdx).copy();
+
+    rowConfigs.forEach((_, i) => innerTable.insertTableRow(tIdx + i, tmplRow.copy()));
+    innerTable.removeRow(tIdx + rowConfigs.length);
+
+    rowConfigs.forEach((cfg, i) => {
+      const row = innerTable.getRow(tIdx + i);
+      row.setMinimumHeight(0);
+
+      clearCell_(row.getCell(0));
+      writeStyledCell_(row.getCell(1), cfg.descParagraphs, cfg.gapAfter, cfg.vAlign);
+      writeStyledCell_(row.getCell(2), cfg.qty   ? [{ text: cfg.qty,   bold: true }] : [], 0, cfg.vAlign);
+      writeStyledCell_(row.getCell(3), cfg.unit  ? [{ text: cfg.unit,  bold: true }] : [], 0, cfg.vAlign);
+      writeStyledCell_(row.getCell(4), cfg.price ? [{ text: cfg.price, bold: true }] : [], 0, cfg.vAlign);
+      writeStyledCell_(row.getCell(5), cfg.amt   ? [{ text: cfg.amt,   bold: true }] : [], 0, cfg.vAlign);
+    });
+
+    if (DOC_CONFIG.HIDE_BORDERS) {
+      outerTable.setBorderWidth(0);
+      innerTable.setBorderWidth(0);
+    }
+
+    console.log(`Layout debug (table ${tableIdx + 1}/${itemTables.length}):`, JSON.stringify({
+      templateOuterHeightPt: templateOuterHeight,
+      innerRowCount: rowConfigs.length
+    }));
   });
 
-  if (DOC_CONFIG.HIDE_BORDERS) {
-    outerTable.setBorderWidth(0);
-    innerTable.setBorderWidth(0);
-  }
-
   const estLines = estimateLines_(rowConfigs);
-  console.log('Layout debug:', JSON.stringify({
-    templateOuterHeightPt: templateOuterHeight,
+  console.log('Layout summary:', JSON.stringify({
+    tablesPopulated: itemTables.length,
     innerRowCount: rowConfigs.length,
     estimatedLines: estLines
   }));
@@ -617,22 +631,6 @@ function extractDriveFileId(url){
   const str = String(url);
   const match = str.match(/\/d\/([a-zA-Z0-9-_]+)/) || str.match(/[?&]id=([a-zA-Z0-9-_]+)/);
   return match ? match[1] : null; 
-}
-
-function trashPreviousPermitDoc_(existingDocUrl, newDocId) {
-  const existingId = extractDriveFileId(existingDocUrl);
-  if (!existingId || existingId === newDocId || existingId === PROPS.TEMPLATE_DOC_ID) {
-    return;
-  }
-
-  try {
-    const oldFile = DriveApp.getFileById(existingId);
-    if (!oldFile.isTrashed()) {
-      oldFile.setTrashed(true);
-    }
-  } catch (err) {
-    console.warn(`Could not trash previous doc ID ${existingId}: ${err}`);
-  }
 }
 
 
@@ -715,6 +713,22 @@ function writeDocUrlToJira(issueKey, docUrl){
   }
 }
 
+function trashPreviousPermitDoc_(existingDocUrl, newDocId) {
+  const existingId = extractDriveFileId(existingDocUrl);
+  if (!existingId || existingId === newDocId || existingId === PROPS.TEMPLATE_DOC_ID) {
+    return;
+  }
+
+  try {
+    const oldFile = DriveApp.getFileById(existingId);
+    if (!oldFile.isTrashed()) {
+      oldFile.setTrashed(true);
+    }
+  } catch (err) {
+    console.warn(`Could not trash previous doc ID ${existingId}: ${err}`);
+  }
+}
+
 function setupDocUrlTrigger(){
   ScriptApp.getProjectTriggers()
     .filter(t => t.getHandlerFunction() === 'onDocUrlEdit')
@@ -757,7 +771,8 @@ function findRowIndex_(table, marker) {
 }
 
 // ============ FOR DOCS
-function findNestedItemsTable_(body, marker) {
+function findAllNestedItemsTables_(body, marker) {
+  const matches = [];
   const tables = body.getTables();
   for (let t = 0; t < tables.length; t++) {
     const outerTable = tables[t];
@@ -770,14 +785,17 @@ function findNestedItemsTable_(body, marker) {
           if (child.getType() === DocumentApp.ElementType.TABLE) {
             const innerTable = child.asTable();
             if (innerTable.getText().indexOf(marker) !== -1) {
-              return { outerTable, outerRow, outerCell, innerTable };
+              matches.push({ outerTable, outerRow, outerCell, innerTable });
             }
           }
         }
       }
     }
   }
-  throw new Error(`Nested table containing "${marker}" not found. Check template setup.`);
+  if (matches.length === 0) {
+    throw new Error(`Nested table containing "${marker}" not found. Check template setup.`);
+  }
+  return matches;
 }
 
 function shrinkEmptyParagraph_(p, fontSize = 1) {
